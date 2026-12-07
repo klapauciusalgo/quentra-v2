@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { formatPrice, formatPercent, formatDateTime, playRetroSound } from '../utils/formatters';
 import strategiesData from '../data/strategiesData.json';
 import strategiesDataEth from '../data/strategiesData_eth.json';
@@ -21,15 +21,21 @@ import {
   ArrowUpDown,
   LineChart
 } from 'lucide-react';
+import { ExperimentalChip, ExperimentalNotice } from './ExperimentalBadge';
 import AlgoVsBtcVisualizer from './AlgoVsBtcVisualizer';
 import ProOnlyOverlay from './ProOnlyOverlay';
+import { buildYoyComparison, toggleCompare, MAX_COMPARE_ALGOS } from '../utils/yoyCompare';
+import MonthlyPerformance from './MonthlyPerformance';
+import TradeDrawdownPanel from './TradeDrawdownPanel';
+import { summarizeExcursions, excursionFor } from '../utils/tradeExcursion';
 
 export default function StrategyDetail({ 
   strategyId, 
   isOpen, 
   onClose, 
   onSelectStrategy,
-  selectedAsset = 'BTCUSDT'
+  selectedAsset = 'BTCUSDT',
+  catalogStrategies = [],
 }) {
   const { session } = useAuth();
   const [strategy, setStrategy] = useState(null);
@@ -39,6 +45,11 @@ export default function StrategyDetail({
   const [sortOrder, setSortOrder] = useState('DESC'); // DESC (Newest First), ASC (Oldest First)
   const [tradeSearch, setTradeSearch] = useState('');
   const [activeTab, setActiveTab] = useState('overview'); // overview, yearly, trades
+  const [compareIds, setCompareIds] = useState([]);
+  const [marketYearly, setMarketYearly] = useState([]);
+  const [marketPeriodDd, setMarketPeriodDd] = useState(null);
+  const [excursions, setExcursions] = useState(null);
+  const [excursionState, setExcursionState] = useState('idle'); // idle, loading, ready, locked, error
   const canRenderRestricted = Boolean(
     strategy?.entitlements?.strategy_logic === true
       && strategy?.entitlements?.execution_parameters === true
@@ -95,11 +106,80 @@ export default function StrategyDetail({
     };
   }, [strategyId, isOpen, selectedAsset, session?.access_token]);
 
+  // Mark-to-market drawdown per trade, fetched once per algo/asset when the
+  // Trade Logs tab opens. The ref (not state) guards the request so a state
+  // change can't re-run this effect and cancel its own response.
+  const excursionKeyRef = useRef(null);
+  useEffect(() => {
+    if (!isOpen || !strategyId || activeTab !== 'trades') return undefined;
+    const key = `${strategyId}|${selectedAsset}`;
+    if (excursionKeyRef.current === key) return undefined;
+    excursionKeyRef.current = key;
+    setExcursions(null);
+    setExcursionState('loading');
+    const headers = session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : undefined;
+    fetch(`/api/strategies/${strategyId}/excursions?symbol=${selectedAsset}`, { headers })
+      .then((res) => (res.ok ? res.json() : Promise.reject(new Error(String(res.status)))))
+      .then((data) => {
+        if (excursionKeyRef.current !== key) return; // user moved to another algo/asset
+        if (data?.locked) { setExcursionState('locked'); return; }
+        setExcursions(data?.trades || {});
+        setExcursionState('ready');
+      })
+      .catch(() => {
+        if (excursionKeyRef.current !== key) return;
+        excursionKeyRef.current = null; // allow a retry on the next tab visit
+        setExcursionState('error');
+      });
+    return undefined;
+  }, [isOpen, strategyId, selectedAsset, activeTab, session?.access_token]);
+
+  useEffect(() => {
+    if (excursionKeyRef.current === `${strategyId}|${selectedAsset}` && isOpen) return;
+    excursionKeyRef.current = null;
+    setExcursions(null);
+    setExcursionState('idle');
+  }, [isOpen, strategyId, selectedAsset]);
+
+  // Buy-and-hold yearly returns of the asset (public data).
+  useEffect(() => {
+    if (!isOpen) return undefined;
+    let cancelled = false;
+    fetch(`/api/market/yearly?symbol=${selectedAsset}`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (cancelled) return;
+        setMarketYearly(Array.isArray(data?.yearly) ? data.yearly : []);
+        setMarketPeriodDd(typeof data?.period_max_drawdown_pct === 'number' ? data.period_max_drawdown_pct : null);
+      })
+      .catch(() => {
+        if (!cancelled) setMarketYearly([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, selectedAsset]);
+
+  // Comparison selection belongs to one algo on one asset.
+  useEffect(() => {
+    setCompareIds([]);
+  }, [strategyId, selectedAsset]);
+
   const isLong = strategy?.type === 'LONG';
   const m = strategy?.metrics || {};
   const params = strategy?.parameters || {};
   const trades = strategy?.trades || [];
   const yearly = strategy?.yearly_stats || [];
+  const assetLabel = selectedAsset === 'ETHUSDT' ? 'ETH' : 'BTC';
+  const compareOptions = (catalogStrategies || []).filter((s) => s?.id && s.id !== strategyId);
+  const compareAlgos = compareIds
+    .map((id) => compareOptions.find((s) => s.id === id))
+    .filter(Boolean);
+  const yoy = useMemo(
+    () => buildYoyComparison(yearly, marketYearly, compareAlgos, trades),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [yearly, marketYearly, compareIds.join('|'), catalogStrategies, trades],
+  );
 
   const totalReturn = m.total_return_pct ?? strategy?.total_return_pct ?? 0;
   const winRate = m.win_rate_pct ?? strategy?.win_rate_pct ?? 0;
@@ -145,6 +225,12 @@ export default function StrategyDetail({
     });
   }, [trades, tradeFilter, yearFilter, tradeSearch, sortOrder]);
 
+  const excursionSummary = useMemo(
+    () => (excursions ? summarizeExcursions(filteredTrades, excursions) : null),
+    [filteredTrades, excursions],
+  );
+  const tradesFiltered = tradeFilter !== 'ALL' || yearFilter !== 'ALL' || Boolean(tradeSearch.trim());
+
   const renderExecutionPrice = (value) => {
     if (canRenderRestricted) return value !== undefined && value !== null ? formatPrice(value) : '-';
     return (
@@ -180,7 +266,7 @@ export default function StrategyDetail({
               <TrendingUp className="w-5 h-5" />
             </div>
             <div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-x-2 gap-y-1.5">
                 <h2 className="text-base md:text-lg font-semibold text-apple-text tracking-tight">
                   {strategy?.name || 'Strategy Detail'}
                 </h2>
@@ -196,6 +282,7 @@ export default function StrategyDetail({
                 <span className="text-xs font-medium px-2 py-0.5 rounded-lg bg-black/[0.04] dark:bg-white/[0.05] border border-black/[0.08] dark:border-white/[0.08] text-apple-muted uppercase">
                   {strategy?.timeframe}
                 </span>
+                {strategy?.experimental && <ExperimentalChip size="md" />}
               </div>
               <p className="text-xs text-apple-blue font-medium mt-0.5">
                 {strategy?.subtitle || strategy?.category || strategy?.archetype}
@@ -271,6 +358,7 @@ export default function StrategyDetail({
               {/* TAB 1: OVERVIEW & LOGIC */}
               {activeTab === 'overview' && (
                 <div className="space-y-6">
+                  {strategy?.experimental && <ExperimentalNotice strategy={strategy} />}
                   {/* Performance Scorecard */}
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
                     <div className="apple-glass-card rounded-2xl p-4">
@@ -374,40 +462,158 @@ export default function StrategyDetail({
               {activeTab === 'yearly' && (
                 <div className="space-y-4">
                   <p className="text-xs text-apple-muted">
-                    Historical year-over-year performance (2020-2026) demonstrating algorithmic consistency across market regimes (bull cycles, bear drawdowns, and structural consolidation).
+                    Year-by-year performance against {assetLabel} buy &amp; hold and, optionally, up to {MAX_COMPARE_ALGOS} other algos on {assetLabel}.
+                    Algo years group trades by entry date; {assetLabel} buy &amp; hold runs from the 1 January open to the 31 December close.
                   </p>
+
+                  {/* Compare picker */}
+                  {compareOptions.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-[11px] font-medium text-apple-muted mr-1">Compare with:</span>
+                      {compareOptions.map((option) => {
+                        const selected = compareIds.includes(option.id);
+                        const disabled = !selected && compareIds.length >= MAX_COMPARE_ALGOS;
+                        return (
+                          <button
+                            key={option.id}
+                            type="button"
+                            disabled={disabled}
+                            onClick={() => {
+                              playRetroSound('blip');
+                              setCompareIds((prev) => toggleCompare(prev, option.id));
+                            }}
+                            className={`px-2.5 py-1 rounded-full text-[11px] font-medium border transition-all ${
+                              selected
+                                ? 'bg-apple-blue text-white border-apple-blue'
+                                : disabled
+                                ? 'opacity-40 cursor-not-allowed border-black/[0.08] dark:border-white/[0.08] text-apple-muted'
+                                : 'border-black/[0.1] dark:border-white/[0.12] text-apple-text hover:border-apple-blue/50 cursor-pointer'
+                            }`}
+                          >
+                            {option.name}
+                          </button>
+                        );
+                      })}
+                      {compareIds.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setCompareIds([])}
+                          className="px-2 py-1 text-[11px] text-apple-muted hover:text-apple-text"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                  )}
 
                   <div className="overflow-x-auto rounded-2xl border border-black/[0.08] dark:border-white/[0.08] bg-black/[0.01] dark:bg-white/[0.02]">
                     <table className="w-full text-left text-xs border-collapse">
                       <thead>
                         <tr className="bg-black/[0.03] dark:bg-white/[0.04] text-apple-muted border-b border-black/[0.08] dark:border-white/[0.08] text-[11px] font-medium">
                           <th className="p-3.5">Year</th>
-                          <th className="p-3.5 text-right">Return</th>
+                          <th className="p-3.5 text-right text-apple-text">{strategy?.name || 'This algo'}</th>
+                          <th className="p-3.5 text-right" title="Deepest peak-to-trough fall of the algo's closed trades that year">Max DD</th>
+                          <th className="p-3.5 text-right">{assetLabel} Buy &amp; Hold</th>
+                          <th className="p-3.5 text-right" title={`Deepest peak-to-trough fall of ${assetLabel} daily closes that year`}>{assetLabel} DD</th>
+                          <th className="p-3.5 text-right">vs {assetLabel}</th>
+                          {compareAlgos.map((algo) => (
+                            <th key={algo.id} className="p-3.5 text-right text-apple-blue">{algo.name}</th>
+                          ))}
                           <th className="p-3.5 text-right">Win Rate</th>
                           <th className="p-3.5 text-right">Profit Factor</th>
-                          <th className="p-3.5 text-right">Trade Count</th>
-                          <th className="p-3.5 text-right">W / L Ratio</th>
+                          <th className="p-3.5 text-right">Trades</th>
+                          <th className="p-3.5 text-right">W / L</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-black/[0.04] dark:divide-white/[0.04]">
-                        {yearly.map((y) => (
-                          <tr key={y.year} className="hover:bg-black/[0.02] dark:hover:bg-white/[0.04] transition-colors">
-                            <td className="p-3.5 font-semibold text-apple-text font-mono">{y.year}</td>
-                            <td className={`p-3.5 text-right font-semibold font-mono tabular-nums ${
-                              (y.total_return_pct || 0) >= 0 ? 'text-apple-green' : 'text-apple-red'
-                            }`}>
-                              {formatPercent(y.total_return_pct || 0)}
-                            </td>
-                            <td className="p-3.5 text-right text-apple-text font-mono tabular-nums">{y.win_rate || 0}%</td>
-                            <td className="p-3.5 text-right text-apple-cyan font-semibold font-mono tabular-nums">{y.profit_factor || 0}x</td>
-                            <td className="p-3.5 text-right text-apple-muted font-mono tabular-nums">{y.trades || 0}</td>
-                            <td className="p-3.5 text-right text-apple-dim font-mono tabular-nums">
-                              {y.wins || 0}W / {y.losses || 0}L
-                            </td>
-                          </tr>
-                        ))}
+                        {yoy.rows.map((row) => {
+                          const cell = (value, id) => (
+                            <span className={`${value >= 0 ? 'text-apple-green' : 'text-apple-red'} ${row.best === id ? 'font-bold' : ''}`}>
+                              {row.best === id ? '★ ' : ''}{formatPercent(value)}
+                            </span>
+                          );
+                          return (
+                            <tr key={row.year} className="hover:bg-black/[0.02] dark:hover:bg-white/[0.04] transition-colors">
+                              <td className="p-3.5 font-semibold text-apple-text font-mono">
+                                {row.year}{row.ytd ? <span className="ml-1 text-[10px] text-apple-muted font-normal">YTD</span> : null}
+                              </td>
+                              <td className="p-3.5 text-right font-semibold font-mono tabular-nums">
+                                {row.algoReturn === null ? <span className="text-apple-dim">—</span> : cell(row.algoReturn, 'algo')}
+                              </td>
+                              <td className="p-3.5 text-right font-mono tabular-nums text-apple-red/90">
+                                {row.dd === null ? <span className="text-apple-dim">—</span> : formatPercent(row.dd)}
+                              </td>
+                              <td className={`p-3.5 text-right font-mono tabular-nums ${row.bh === null ? 'text-apple-dim' : row.bh >= 0 ? 'text-apple-green/80' : 'text-apple-red/80'}`}>
+                                {row.bh === null ? '—' : formatPercent(row.bh)}
+                              </td>
+                              <td className="p-3.5 text-right font-mono tabular-nums text-apple-red/70">
+                                {row.bhDd === null ? <span className="text-apple-dim">—</span> : formatPercent(row.bhDd)}
+                              </td>
+                              <td className={`p-3.5 text-right font-mono tabular-nums ${row.vsBh === null ? 'text-apple-dim' : row.vsBh >= 0 ? 'text-apple-green' : 'text-apple-red'}`}>
+                                {row.vsBh === null ? '—' : formatPercent(row.vsBh)}
+                              </td>
+                              {compareAlgos.map((algo) => (
+                                <td key={algo.id} className="p-3.5 text-right font-mono tabular-nums">
+                                  {row.compares[algo.id] === null ? <span className="text-apple-dim">—</span> : cell(row.compares[algo.id], algo.id)}
+                                </td>
+                              ))}
+                              <td className="p-3.5 text-right text-apple-text font-mono tabular-nums">{row.stats ? `${row.stats.win_rate || 0}%` : '—'}</td>
+                              <td className="p-3.5 text-right text-apple-cyan font-semibold font-mono tabular-nums">{row.stats ? `${row.stats.profit_factor || 0}x` : '—'}</td>
+                              <td className="p-3.5 text-right text-apple-muted font-mono tabular-nums">{row.stats ? row.stats.trades || 0 : '—'}</td>
+                              <td className="p-3.5 text-right text-apple-dim font-mono tabular-nums">
+                                {row.stats ? `${row.stats.wins || 0}W / ${row.stats.losses || 0}L` : '—'}
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
+                      <tfoot>
+                        <tr className="border-t border-black/[0.1] dark:border-white/[0.12] bg-black/[0.02] dark:bg-white/[0.03] text-[11px]">
+                          <td className="p-3.5 font-semibold text-apple-text">Total</td>
+                          <td className={`p-3.5 text-right font-bold font-mono tabular-nums ${yoy.summary.algoTotal >= 0 ? 'text-apple-green' : 'text-apple-red'}`}>
+                            {formatPercent(yoy.summary.algoTotal)}
+                          </td>
+                          <td className="p-3.5 text-right font-mono tabular-nums text-apple-red font-semibold" title="Max drawdown of the full trade history">
+                            {formatPercent(maxDrawdown)}
+                          </td>
+                          <td className={`p-3.5 text-right font-mono tabular-nums ${yoy.summary.bhTotal >= 0 ? 'text-apple-green/80' : 'text-apple-red/80'}`}>
+                            {yoy.summary.comparedYears ? formatPercent(yoy.summary.bhTotal) : '—'}
+                          </td>
+                          <td className="p-3.5 text-right font-mono tabular-nums text-apple-red/80" title={`${assetLabel} max drawdown since 2020`}>
+                            {marketPeriodDd === null ? '—' : formatPercent(marketPeriodDd)}
+                          </td>
+                          <td className="p-3.5 text-right text-apple-muted font-mono tabular-nums">
+                            {yoy.summary.comparedYears ? `Beat ${yoy.summary.beatYears}/${yoy.summary.comparedYears} yrs` : '—'}
+                          </td>
+                          {compareAlgos.map((algo) => (
+                            <td key={algo.id} className={`p-3.5 text-right font-bold font-mono tabular-nums ${yoy.summary.compareTotals[algo.id] >= 0 ? 'text-apple-green' : 'text-apple-red'}`}>
+                              {formatPercent(yoy.summary.compareTotals[algo.id])}
+                            </td>
+                          ))}
+                          <td colSpan={4} className="p-3.5 text-right text-apple-muted">
+                            {compareAlgos.length > 0
+                              ? `★ best year: ${strategy?.name || 'This algo'} ${yoy.summary.wins.algo || 0}× · ${compareAlgos
+                                  .map((algo) => `${algo.name} ${yoy.summary.wins[algo.id] || 0}×`)
+                                  .join(' · ')}`
+                              : 'Pick algos above to compare'}
+                          </td>
+                        </tr>
+                      </tfoot>
                     </table>
+                  </div>
+                  <p className="text-[10px] text-apple-dim">
+                    &quot;vs {assetLabel}&quot; = algo return minus {assetLabel} return for that year. Max DD = deepest peak-to-trough fall of the algo&apos;s compounded closed trades in the period; {assetLabel} DD uses daily closes from the period&apos;s first open. Totals compound the yearly returns; the buy &amp; hold total covers only the years this algo traded.
+                  </p>
+
+                  <div className="border-t border-black/[0.06] dark:border-white/[0.08] pt-5">
+                    <MonthlyPerformance
+                      strategyId={strategyId}
+                      algoName={strategy?.name || 'This algo'}
+                      trades={trades}
+                      selectedAsset={selectedAsset}
+                      compareAlgos={compareAlgos}
+                      yearlyMarket={marketYearly}
+                    />
                   </div>
                 </div>
               )}
@@ -501,28 +707,37 @@ export default function StrategyDetail({
                     </div>
                   </div>
 
+                  <TradeDrawdownPanel
+                    summary={excursionSummary}
+                    state={excursionState === 'idle' ? 'loading' : excursionState}
+                    filtered={tradesFiltered}
+                  />
+
                   {/* Trades Table */}
                   <div className="overflow-x-auto rounded-2xl border border-black/[0.08] dark:border-white/[0.08] bg-black/[0.01] dark:bg-white/[0.02] max-h-[440px]">
                     <table className="w-full text-left text-xs border-collapse">
                       <thead className="sticky top-0 bg-white dark:bg-[#15161F] text-apple-muted border-b border-black/[0.08] dark:border-white/[0.08] text-[11px] font-medium z-10">
                         <tr>
-                          <th className="p-3">#</th>
-                          <th className="p-3 text-center">Side</th>
-                          <th className="p-3">Entry Time</th>
-                          <th className="p-3">Exit Time</th>
-                          <th className="p-3 text-right">Entry Price</th>
-                          <th className="p-3 text-right">Exit Price</th>
-                          <th className="p-3 text-right">Net Return</th>
-                          <th className="p-3">Exit Reason</th>
+                          <th className="px-2.5 py-3">#</th>
+                          <th className="px-2.5 py-3 text-center">Side</th>
+                          <th className="px-2.5 py-3 whitespace-nowrap">Entry Time</th>
+                          <th className="px-2.5 py-3 whitespace-nowrap">Exit Time</th>
+                          <th className="px-2.5 py-3 text-right whitespace-nowrap">Entry Price</th>
+                          <th className="px-2.5 py-3 text-right whitespace-nowrap">Exit Price</th>
+                          <th className="px-2.5 py-3 text-right whitespace-nowrap">Net Return</th>
+                          <th className="px-2.5 py-3 text-right whitespace-nowrap" title="Mark-to-market drawdown: deepest fall of the trade's capital from its running peak while the position was open (fees and partial take-profit included)">MTM DD</th>
+                          <th className="px-2.5 py-3 text-right whitespace-nowrap" title="Worst price move against entry (MAE) / best move in favour (MFE)">MAE / MFE</th>
+                          <th className="px-2.5 py-3 whitespace-nowrap">Exit Reason</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-black/[0.04] dark:divide-white/[0.04]">
                         {filteredTrades.map((t) => {
                           const isWin = (t.net_return_pct || 0) > 0;
+                          const ex = excursionFor(t, excursions);
                           return (
                             <tr key={t.trade_no} className="hover:bg-black/[0.02] dark:hover:bg-white/[0.04] transition-colors">
-                              <td className="p-3 font-mono text-apple-dim font-semibold">#{t.trade_no}</td>
-                              <td className="p-3 text-center">
+                              <td className="px-2.5 py-3 font-mono text-apple-dim font-semibold">#{t.trade_no}</td>
+                              <td className="px-2.5 py-3 text-center">
                                 <span className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
                                   (t.side || strategy?.type) === 'LONG'
                                     ? 'bg-apple-green/10 text-apple-green'
@@ -531,18 +746,18 @@ export default function StrategyDetail({
                                   {t.side || strategy?.type}
                                 </span>
                               </td>
-                              <td className="p-3 font-mono text-apple-muted text-[11px]">
+                              <td className="px-2.5 py-3 font-mono text-apple-muted text-[11px] whitespace-nowrap">
                                 {String(t.entry_time).substring(0, 16).replace('T', ' ')}
                               </td>
-                              <td className="p-3 font-mono text-apple-muted text-[11px]">
+                              <td className="px-2.5 py-3 font-mono text-apple-muted text-[11px] whitespace-nowrap">
                                 {t.exit_time && !String(t.exit_time).includes('RUNNING')
                                   ? String(t.exit_time).substring(0, 16).replace('T', ' ')
                                   : <span className="text-apple-cyan font-semibold">Running</span>}
                               </td>
-                              <td className="p-3 text-right font-mono tabular-nums text-apple-text">
+                              <td className="px-2.5 py-3 text-right font-mono tabular-nums text-apple-text">
                                 {renderExecutionPrice(t.entry_price)}
                               </td>
-                              <td className="p-3 text-right font-mono tabular-nums text-apple-text">
+                              <td className="px-2.5 py-3 text-right font-mono tabular-nums text-apple-text">
                                 {renderExecutionPrice(t.exit_price)}
                               </td>
                               <td className={`p-3 text-right font-mono font-semibold tabular-nums ${
@@ -550,7 +765,25 @@ export default function StrategyDetail({
                               }`}>
                                 {formatPercent(t.net_return_pct || 0)}
                               </td>
-                              <td className="p-3 text-[11px] text-apple-muted truncate max-w-[180px]">
+                              <td className="px-2.5 py-3 text-right font-mono tabular-nums whitespace-nowrap">
+                                {ex ? (
+                                  <span
+                                    className={ex.mtm_dd_pct <= -5 ? 'text-apple-red font-semibold' : 'text-apple-red'}
+                                    style={ex.mtm_dd_pct > -1 ? { opacity: 0.6 } : undefined}
+                                    title={`Deepest fall from peak while open: ${formatPercent(ex.mtm_dd_pct)}`}
+                                  >
+                                    {formatPercent(ex.mtm_dd_pct)}
+                                  </span>
+                                ) : <span className="text-apple-dim">{excursionState === 'loading' ? '…' : '—'}</span>}
+                              </td>
+                              <td className="px-2.5 py-3 text-right font-mono tabular-nums whitespace-nowrap text-[11px] text-apple-muted">
+                                {ex ? (
+                                  <span title="Max adverse / max favourable price excursion vs entry">
+                                    {formatPercent(Math.abs(ex.mae_pct) < 0.005 ? 0 : ex.mae_pct)} <span className="text-apple-dim">/</span> <span className="text-apple-green">{formatPercent(ex.mfe_pct)}</span>
+                                  </span>
+                                ) : <span className="text-apple-dim">—</span>}
+                              </td>
+                              <td className="px-2.5 py-3 text-[11px] text-apple-muted truncate max-w-[140px]">
                                 {t.exit_reason || 'Exit Rule'}
                               </td>
                             </tr>

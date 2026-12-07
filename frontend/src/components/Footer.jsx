@@ -2,25 +2,25 @@ import React from 'react';
 
 const DISCOVER_LINKS = [
   { label: 'Trading terminal', href: '/app' },
-  { label: 'Strategy directory', href: '/#strategies' },
-  { label: 'Market floor', href: '/#motion' },
+  { label: 'Leaderboard', href: '/#leaderboard' },
+  { label: 'Product tour', href: '/#tour' },
 ];
 
 const RESEARCH_LINKS = [
-  { label: 'Novera', href: '/app?strategy=pippo-30m-new-gen' },
-  { label: 'Kairon', href: '/app?strategy=pippo-30m-grd' },
-  { label: 'Methodology', href: '/#features' },
+  { label: 'Aurelis', href: '/app?strategy=pippo-30m-alpha' },
+  { label: 'Bull vs bear years', href: '/#years' },
+  { label: 'Methodology', href: '/#method' },
 ];
 
 const EVIDENCE_LINKS = [
-  { label: 'Trade logs', href: '/app?strategy=pippo-30m-new-gen' },
-  { label: 'Data sources', href: '/#features' },
+  { label: 'Trade logs', href: '/app?strategy=pippo-30m-alpha' },
+  { label: 'Data sources', href: '/#method' },
   { label: 'System status', href: '/app' },
 ];
 
 const QUENTRA_LINKS = [
-  { label: 'About Quentra', href: '/#features' },
-  { label: 'Capital defense', href: '/#risk' },
+  { label: 'FAQ', href: '/#faq' },
+  { label: 'Risk note', href: '/#risk-note' },
 ];
 
 function FooterColumn({ title, links }) {
@@ -114,8 +114,8 @@ export default function Footer({ status = {}, onLaunch }) {
         <div className="flex flex-col gap-3 border-t border-apple-border pt-4 text-[11px] text-apple-dim sm:flex-row sm:items-center sm:justify-between">
           <span>© 2026 Quentra</span>
           <div className="flex gap-5">
-            <a href="/#features" className="transition-colors hover:text-apple-text">Privacy</a>
-            <a href="/#features" className="transition-colors hover:text-apple-text">Terms</a>
+            <a href="/#risk-note" className="transition-colors hover:text-apple-text">Privacy</a>
+            <a href="/#risk-note" className="transition-colors hover:text-apple-text">Terms</a>
             <a href="/app" className="transition-colors hover:text-apple-text">Security</a>
           </div>
         </div>

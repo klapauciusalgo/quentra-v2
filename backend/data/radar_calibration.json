@@ -1,0 +1,374 @@
+{
+  "horizon_candles": 6,
+  "method": "Calibrate Signal Radar tiers on history (SMC algos, 2020 -> now).",
+  "algos": {
+    "pippo-30m-alpha": {
+      "BTCUSDT": {
+        "tight": {
+          "n": 180,
+          "hit_rate": 0.4889,
+          "median_candles": 1.0
+        },
+        "normal": {
+          "n": 286,
+          "hit_rate": 0.3636,
+          "median_candles": 2.0
+        },
+        "early": {
+          "n": 874,
+          "hit_rate": 0.1991,
+          "median_candles": 3.0
+        },
+        "far": {
+          "n": 4301,
+          "hit_rate": 0.0491,
+          "median_candles": 4.0
+        }
+      },
+      "ETHUSDT": {
+        "tight": {
+          "n": 186,
+          "hit_rate": 0.5806,
+          "median_candles": 2.0
+        },
+        "normal": {
+          "n": 386,
+          "hit_rate": 0.443,
+          "median_candles": 3.0
+        },
+        "early": {
+          "n": 959,
+          "hit_rate": 0.2242,
+          "median_candles": 3.0
+        },
+        "far": {
+          "n": 4302,
+          "hit_rate": 0.049,
+          "median_candles": 4.0
+        }
+      }
+    },
+    "pippo-30m-scalp": {
+      "BTCUSDT": {
+        "tight": {
+          "n": 163,
+          "hit_rate": 0.4969,
+          "median_candles": 1.0
+        },
+        "normal": {
+          "n": 248,
+          "hit_rate": 0.4113,
+          "median_candles": 2.0
+        },
+        "early": {
+          "n": 708,
+          "hit_rate": 0.2062,
+          "median_candles": 3.0
+        },
+        "far": {
+          "n": 3684,
+          "hit_rate": 0.0502,
+          "median_candles": 4.0
+        }
+      },
+      "ETHUSDT": {
+        "tight": {
+          "n": 168,
+          "hit_rate": 0.5774,
+          "median_candles": 1.0
+        },
+        "normal": {
+          "n": 359,
+          "hit_rate": 0.4596,
+          "median_candles": 3.0
+        },
+        "early": {
+          "n": 880,
+          "hit_rate": 0.2318,
+          "median_candles": 3.0
+        },
+        "far": {
+          "n": 3947,
+          "hit_rate": 0.0517,
+          "median_candles": 4.0
+        }
+      }
+    },
+    "pippo-1h-enhanced": {
+      "BTCUSDT": {
+        "tight": {
+          "n": 137,
+          "hit_rate": 0.5401,
+          "median_candles": 1.0
+        },
+        "normal": {
+          "n": 207,
+          "hit_rate": 0.4589,
+          "median_candles": 2.0
+        },
+        "early": {
+          "n": 641,
+          "hit_rate": 0.2559,
+          "median_candles": 4.0
+        },
+        "far": {
+          "n": 3238,
+          "hit_rate": 0.0516,
+          "median_candles": 4.0
+        }
+      },
+      "ETHUSDT": {
+        "tight": {
+          "n": 178,
+          "hit_rate": 0.4831,
+          "median_candles": 2.0
+        },
+        "normal": {
+          "n": 298,
+          "hit_rate": 0.4497,
+          "median_candles": 2.0
+        },
+        "early": {
+          "n": 826,
+          "hit_rate": 0.2373,
+          "median_candles": 3.0
+        },
+        "far": {
+          "n": 3902,
+          "hit_rate": 0.0466,
+          "median_candles": 4.0
+        }
+      }
+    },
+    "pippo-4h-original": {
+      "BTCUSDT": {
+        "tight": {
+          "n": 115,
+          "hit_rate": 0.6087,
+          "median_candles": 1.0
+        },
+        "normal": {
+          "n": 296,
+          "hit_rate": 0.3885,
+          "median_candles": 2.0
+        },
+        "early": {
+          "n": 713,
+          "hit_rate": 0.2342,
+          "median_candles": 4.0
+        },
+        "far": {
+          "n": 1022,
+          "hit_rate": 0.1018,
+          "median_candles": 4.0
+        }
+      },
+      "ETHUSDT": {
+        "tight": {
+          "n": 153,
+          "hit_rate": 0.6797,
+          "median_candles": 1.5
+        },
+        "normal": {
+          "n": 238,
+          "hit_rate": 0.437,
+          "median_candles": 2.0
+        },
+        "early": {
+          "n": 604,
+          "hit_rate": 0.2649,
+          "median_candles": 4.0
+        },
+        "far": {
+          "n": 969,
+          "hit_rate": 0.1269,
+          "median_candles": 4.0
+        }
+      }
+    },
+    "pippo-4h-original-vt": {
+      "BTCUSDT": {
+        "tight": {
+          "n": 115,
+          "hit_rate": 0.6087,
+          "median_candles": 1.0
+        },
+        "normal": {
+          "n": 296,
+          "hit_rate": 0.3885,
+          "median_candles": 2.0
+        },
+        "early": {
+          "n": 713,
+          "hit_rate": 0.2342,
+          "median_candles": 4.0
+        },
+        "far": {
+          "n": 1022,
+          "hit_rate": 0.1018,
+          "median_candles": 4.0
+        }
+      },
+      "ETHUSDT": {
+        "tight": {
+          "n": 153,
+          "hit_rate": 0.6797,
+          "median_candles": 1.5
+        },
+        "normal": {
+          "n": 238,
+          "hit_rate": 0.437,
+          "median_candles": 2.0
+        },
+        "early": {
+          "n": 604,
+          "hit_rate": 0.2649,
+          "median_candles": 4.0
+        },
+        "far": {
+          "n": 969,
+          "hit_rate": 0.1269,
+          "median_candles": 4.0
+        }
+      }
+    },
+    "pippo-30m-short-v2-a": {
+      "BTCUSDT": {
+        "tight": {
+          "n": 161,
+          "hit_rate": 0.5031,
+          "median_candles": 2.0
+        },
+        "normal": {
+          "n": 262,
+          "hit_rate": 0.3817,
+          "median_candles": 2.0
+        },
+        "early": {
+          "n": 725,
+          "hit_rate": 0.2041,
+          "median_candles": 3.0
+        },
+        "far": {
+          "n": 6097,
+          "hit_rate": 0.0305,
+          "median_candles": 4.0
+        }
+      },
+      "ETHUSDT": {
+        "tight": {
+          "n": 221,
+          "hit_rate": 0.4344,
+          "median_candles": 1.0
+        },
+        "normal": {
+          "n": 397,
+          "hit_rate": 0.335,
+          "median_candles": 3.0
+        },
+        "early": {
+          "n": 1078,
+          "hit_rate": 0.1976,
+          "median_candles": 3.0
+        },
+        "far": {
+          "n": 9422,
+          "hit_rate": 0.0256,
+          "median_candles": 4.0
+        }
+      }
+    },
+    "pippo-30m-short-v2-b": {
+      "BTCUSDT": {
+        "tight": {
+          "n": 176,
+          "hit_rate": 0.517,
+          "median_candles": 2.0
+        },
+        "normal": {
+          "n": 413,
+          "hit_rate": 0.3705,
+          "median_candles": 2.0
+        },
+        "early": {
+          "n": 1242,
+          "hit_rate": 0.1932,
+          "median_candles": 4.0
+        },
+        "far": {
+          "n": 13990,
+          "hit_rate": 0.021,
+          "median_candles": 4.0
+        }
+      },
+      "ETHUSDT": {
+        "tight": {
+          "n": 312,
+          "hit_rate": 0.5321,
+          "median_candles": 2.0
+        },
+        "normal": {
+          "n": 518,
+          "hit_rate": 0.3977,
+          "median_candles": 2.0
+        },
+        "early": {
+          "n": 1631,
+          "hit_rate": 0.2262,
+          "median_candles": 3.0
+        },
+        "far": {
+          "n": 19884,
+          "hit_rate": 0.0209,
+          "median_candles": 4.0
+        }
+      }
+    },
+    "pippo-30m-short-v2-c": {
+      "BTCUSDT": {
+        "tight": {
+          "n": 133,
+          "hit_rate": 0.4662,
+          "median_candles": 1.0
+        },
+        "normal": {
+          "n": 251,
+          "hit_rate": 0.3865,
+          "median_candles": 2.0
+        },
+        "early": {
+          "n": 729,
+          "hit_rate": 0.2058,
+          "median_candles": 3.0
+        },
+        "far": {
+          "n": 6737,
+          "hit_rate": 0.0319,
+          "median_candles": 4.0
+        }
+      },
+      "ETHUSDT": {
+        "tight": {
+          "n": 170,
+          "hit_rate": 0.4529,
+          "median_candles": 1.0
+        },
+        "normal": {
+          "n": 331,
+          "hit_rate": 0.3353,
+          "median_candles": 3.0
+        },
+        "early": {
+          "n": 963,
+          "hit_rate": 0.1952,
+          "median_candles": 3.0
+        },
+        "far": {
+          "n": 9393,
+          "hit_rate": 0.025,
+          "median_candles": 4.0
+        }
+      }
+    }
+  }
+}

@@ -244,7 +244,8 @@ def test_public_broadcast_redacts_signal_ticket_and_partial_execution_levels():
     }
 
     result = redact_broadcast_message(event)
-    assert result is None
+    # Only a content-free activity ping reaches the public socket.
+    assert result == {"type": "SIGNAL_ACTIVITY", "event_time": None}
 
 
 def test_free_strategy_payload_drops_open_trades_and_live_markers():

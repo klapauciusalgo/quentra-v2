@@ -11,11 +11,18 @@ EXPECTED_NAMES = {
     "pippo-30m-short-v2-b": "Velora",
     "pippo-30m-short-v2-c": "Sorevia",
     "pippo-30m-alpha": "Aurelis",
+    "pippo-30m-alpha-v2": "Aurelis V2",
+    "pippo-30m-alpha-short": "Aurelis Short",
     "pippo-30m-scalp": "Tessara",
     "pippo-1h-enhanced": "Elaris",
     "pippo-4h-original": "Orvane",
+    "pippo-4h-original-vt": "Orvane VT",
     "pure-macro-weekly-ma55": "Mavora",
 }
+
+
+# Experimental strategies that only exist on BTC.
+BTC_ONLY = {"pippo-30m-alpha-short", "pippo-30m-alpha-v2"}
 
 
 def test_branding_catalog_is_complete_and_stable():
@@ -58,4 +65,10 @@ def test_btc_and_eth_static_catalogs_use_the_brand_names():
     ):
         catalog = json.loads((repo_root / relative_path).read_text())
         names = {strategy["id"]: strategy["name"] for strategy in catalog}
-        assert {strategy_id: names[strategy_id] for strategy_id in EXPECTED_NAMES} == EXPECTED_NAMES, relative_path
+        expected = {
+            sid: name for sid, name in EXPECTED_NAMES.items()
+            if not (sid in BTC_ONLY and "eth" in relative_path.lower())
+        }
+        assert {strategy_id: names[strategy_id] for strategy_id in expected} == expected, relative_path
+        if "eth" in relative_path.lower():
+            assert not BTC_ONLY & set(names), relative_path

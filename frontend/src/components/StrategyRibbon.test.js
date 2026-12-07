@@ -15,3 +15,8 @@ test('redacted regime telemetry never falls back to exact MA55 values', () => {
   assert.doesNotMatch(floorSource, /weekly_ma55 \|\| 82654/);
   assert.doesNotMatch(floorSource, /distance_pct \|\| -6\.5/);
 });
+
+test('weekly MA55 pill keeps a visible label on mobile so the level is not read as the price', () => {
+  const src = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), 'StrategyRibbon.jsx'), 'utf8');
+  assert.match(src, /<span className="text-apple-dim sm:hidden">Weekly MA55<\/span>/);
+});

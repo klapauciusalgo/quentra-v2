@@ -10,12 +10,7 @@ export default function Header({
   floor, 
   theme = 'light',
   onToggleTheme,
-  onSimulateSignal,
-  activeSignals = [],
-  notifications = [],
-  onSelectStrategy,
-  onCloseSignal,
-  onClearNotifications,
+  signalCenter = {},
   onGoToLanding,
   selectedAsset = 'BTCUSDT',
   onSelectAsset
@@ -201,16 +196,7 @@ export default function Header({
           </div>
 
           {/* Active Signal Notification Bell Menu */}
-          <NotificationBell
-            activeSignals={activeSignals}
-            notifications={notifications}
-            currentBtcPrice={ticker?.price || (selectedAsset === 'ETHUSDT' ? 2650 : 77300)}
-            onSelectStrategy={onSelectStrategy}
-            onSimulateSignal={onSimulateSignal}
-            onCloseSignal={onCloseSignal}
-            onClearNotifications={onClearNotifications}
-            selectedAsset={selectedAsset}
-          />
+          <NotificationBell {...signalCenter} />
 
           {/* Return to Landing Page Overview */}
           {onGoToLanding && (

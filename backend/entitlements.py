@@ -410,8 +410,15 @@ def redact_broadcast_message(message: Mapping[str, Any]) -> dict[str, Any] | Non
         "breakeven_locked",
         "signal_exit",
         "position_closed",
+        "stop_updated",
     }:
-        return None
+        if result.get("simulated"):
+            return None
+        # The socket is unauthenticated, so signal details never go out on
+        # it. A content-free activity ping lets entitled clients fetch the
+        # authorized /api/signals/feed immediately instead of waiting for
+        # their next poll.
+        return {"type": "SIGNAL_ACTIVITY", "event_time": result.get("event_time")}
     if "ticket" in result:
         result["ticket"] = redact_live_ticket(result["ticket"], is_pro=False)
     if "floor" in result and isinstance(result["floor"], Mapping):

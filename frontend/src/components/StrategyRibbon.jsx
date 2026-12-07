@@ -13,6 +13,7 @@ import {
   Sliders
 } from 'lucide-react';
 import { getStrategyExecutionRules } from '../utils/strategyRules';
+import { ExperimentalChip } from './ExperimentalBadge';
 
 export function StrategySelectorBar({ 
   strategies = [], 
@@ -59,8 +60,12 @@ export function StrategySelectorBar({
 
         <div className="flex items-center gap-2 text-xs overflow-x-auto no-scrollbar max-w-full">
           {/* Macro Regime Pill */}
-          <div className="flex items-center gap-1.5 bg-black/[0.03] dark:bg-white/[0.04] border border-black/[0.08] dark:border-white/[0.08] rounded-full px-2.5 py-1 whitespace-nowrap shrink-0">
+          <div
+            className="flex items-center gap-1.5 bg-black/[0.03] dark:bg-white/[0.04] border border-black/[0.08] dark:border-white/[0.08] rounded-full px-2.5 py-1 whitespace-nowrap shrink-0"
+            title={`Macro trend line: the 55-week moving average of ${isEth ? 'ETH' : 'BTC'} weekly closes. The percentage is the live price's distance from it.`}
+          >
             <Compass className="w-3.5 h-3.5 text-apple-purple" />
+            <span className="text-apple-dim sm:hidden">Weekly MA55</span>
             <span className="text-apple-dim hidden sm:inline">{isEth ? 'ETH' : 'BTC'} Weekly MA55:</span>
             <span className="text-apple-text font-medium tabular-nums">
               {hasRegimeTelemetry
@@ -107,6 +112,7 @@ export function StrategySelectorBar({
                     }`}>
                       {s.timeframe}
                     </span>
+                    {s.experimental && <ExperimentalChip size="xs" />}
                   </button>
                 );
               })}
@@ -141,6 +147,7 @@ export function StrategySelectorBar({
                     }`}>
                       {s.timeframe}
                     </span>
+                    {s.experimental && <ExperimentalChip size="xs" />}
                   </button>
                 );
               })}

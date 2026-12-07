@@ -1,0 +1,271 @@
+"""Wallet sign-in and Hyperliquid agent-wallet approval (stage 1: connect only).
+
+Flow
+1. POST /api/wallet/challenge   -> EIP-4361 message with a single-use nonce
+2. wallet personal_sign          -> POST /api/wallet/verify -> httpOnly session cookie
+3. POST /api/wallet/agent/prepare -> server generates an agent key (encrypted at
+   rest) and returns the approveAgent EIP-712 payload
+4. wallet eth_signTypedData_v4   -> POST /api/wallet/agent/approve: the server
+   checks the signer is the signed-in wallet, relays to Hyperliquid /exchange,
+   and marks the agent active only if Hyperliquid accepts it.
+
+No orders are placed here. The network defaults to testnet
+(``QUENTRA_HL_NETWORK=mainnet`` switches it).
+
+Cookie-session endpoints reject cross-origin browser requests: the app's CORS
+policy is permissive, so the Origin check plus SameSite=Strict is what keeps
+another site from acting with a user's session.
+"""
+from __future__ import annotations
+
+import os
+import re
+import secrets
+import time
+from typing import Any, Optional
+from urllib.parse import urlparse
+
+import httpx
+from fastapi import APIRouter, HTTPException, Request, Response
+from pydantic import BaseModel, Field
+
+import hl_signing
+from hl_signing import SigningUnavailable
+from hyperliquid_info import normalize_address
+from wallet_store import SESSION_TTL_S, WalletStore
+
+COOKIE = "quentra_wallet"
+PENDING_TTL_S = 15 * 60
+_HEX_SIG = re.compile(r"^0x[0-9a-fA-F]{130}$")
+
+router = APIRouter(prefix="/api/wallet", tags=["wallet"])
+
+_store: Optional[WalletStore] = None
+_transport: Optional[httpx.AsyncBaseTransport] = None  # tests inject a MockTransport
+
+
+def store() -> WalletStore:
+    global _store
+    if _store is None:
+        _store = WalletStore()
+    return _store
+
+
+def configure(*, wallet_store: Optional[WalletStore] = None, transport: Optional[httpx.AsyncBaseTransport] = None) -> None:
+    """Test hook: swap the store and the outbound HTTP transport."""
+    global _store, _transport
+    if wallet_store is not None:
+        _store = wallet_store
+    _transport = transport
+
+
+def network() -> str:
+    net = os.environ.get("QUENTRA_HL_NETWORK", "testnet").strip().lower()
+    return net if net in hl_signing.NETWORKS else "testnet"
+
+
+# ------------------------------------------------------------------ helpers
+def _host(request: Request) -> str:
+    return (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip().lower()
+
+
+def _is_https(request: Request) -> bool:
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "").split(",")[0].strip()
+    return proto == "https"
+
+
+def require_same_origin(request: Request) -> None:
+    origin = request.headers.get("origin")
+    if origin is None:  # non-browser clients; browsers always send Origin on cross-origin POSTs
+        return
+    if urlparse(origin).netloc.lower() != _host(request):
+        raise HTTPException(status_code=403, detail="Cross-origin request rejected")
+
+
+def _session_address(request: Request) -> Optional[str]:
+    return store().session_address(request.cookies.get(COOKIE))
+
+
+def require_session(request: Request) -> str:
+    require_same_origin(request)
+    address = _session_address(request)
+    if not address:
+        raise HTTPException(status_code=401, detail="Connect and sign in with your wallet first")
+    return address
+
+
+def _require_signing() -> None:
+    if not hl_signing.signing_available():
+        raise HTTPException(status_code=503, detail="Wallet signing is not available on this server yet (eth-account missing)")
+
+
+def _agent_view(agent: Optional[dict]) -> Optional[dict]:
+    if not agent:
+        return None
+    return {"agent_address": agent["agent_address"], "status": agent["status"], "network": agent["network"],
+            "created_at": agent["created_at"], "approved_at": agent.get("approved_at")}
+
+
+async def _hl_post(path: str, body: dict) -> Any:
+    url = hl_signing.network_config(network())["api"] + path
+    try:
+        async with httpx.AsyncClient(timeout=15.0, transport=_transport) as client:
+            res = await client.post(url, json=body)
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"Hyperliquid unreachable ({exc.__class__.__name__})") from exc
+    if res.status_code != 200:
+        raise HTTPException(status_code=502, detail=f"Hyperliquid returned HTTP {res.status_code}")
+    try:
+        return res.json()
+    except ValueError as exc:
+        raise HTTPException(status_code=502, detail="Hyperliquid returned an unreadable response") from exc
+
+
+def _friendly_hl_error(msg: str) -> str:
+    low = msg.lower()
+    if "does not exist" in low or "must deposit" in low:
+        net = "testnet " if network() == "testnet" else ""
+        return f"This wallet has no Hyperliquid {net}account yet. Deposit USDC on Hyperliquid first, then approve again."
+    if "nonce" in low:
+        return "The approval expired. Please approve again."
+    return f"Hyperliquid rejected the approval: {msg}"
+
+
+# ------------------------------------------------------------------ models
+class ChallengeIn(BaseModel):
+    address: str
+    chain_id: int = Field(default=1, ge=1)
+
+
+class VerifyIn(BaseModel):
+    address: str
+    nonce: str = Field(min_length=8, max_length=64)
+    signature: str
+
+
+class PrepareIn(BaseModel):
+    chain_id: int = Field(ge=1)
+
+
+class ApproveIn(BaseModel):
+    signature: str
+
+
+# ---------------------------------------------------------------- endpoints
+@router.get("/config")
+async def wallet_config():
+    net = network()
+    return {"network": net, "app_url": hl_signing.NETWORKS[net]["app"], "signing_available": hl_signing.signing_available(),
+            "agent_name": hl_signing.AGENT_NAME}
+
+
+@router.post("/challenge")
+async def wallet_challenge(body: ChallengeIn, request: Request):
+    require_same_origin(request)
+    try:
+        address = normalize_address(body.address)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    host = _host(request) or "quentra"
+    origin = f"{'https' if _is_https(request) else 'http'}://{host}"
+    nonce = secrets.token_hex(12)
+    message, expires = hl_signing.sign_in_message(domain=host, origin=origin, address=address,
+                                                  chain_id=body.chain_id, nonce=nonce)
+    store().put_nonce(nonce, address, message, expires.timestamp())
+    return {"message": message, "nonce": nonce}
+
+
+@router.post("/verify")
+async def wallet_verify(body: VerifyIn, request: Request, response: Response):
+    require_same_origin(request)
+    _require_signing()
+    try:
+        address = normalize_address(body.address)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    message = store().take_nonce(body.nonce, address)
+    if not message:
+        raise HTTPException(status_code=401, detail="Sign-in request expired. Please try again.")
+    try:
+        signer = hl_signing.recover_personal_sign(message, body.signature)
+    except ValueError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    if signer != address:
+        raise HTTPException(status_code=401, detail="Signature does not match this wallet")
+    token = store().create_session(address)
+    response.set_cookie(COOKIE, token, max_age=SESSION_TTL_S, httponly=True, samesite="strict",
+                        secure=_is_https(request), path="/api/wallet")
+    return {"address": address}
+
+
+@router.get("/me")
+async def wallet_me(request: Request, verify: bool = False):
+    address = _session_address(request)
+    net = network()
+    if not address:
+        return {"address": None, "network": net, "agent": None}
+    agent = store().active_agent(address, net) or store().pending_agent(address, net)
+    view = _agent_view(agent)
+    if verify and view and view["status"] == "active":
+        # Confirm Hyperliquid still lists the agent (it can be removed from their UI).
+        rows = await _hl_post("/info", {"type": "extraAgents", "user": address})
+        match = next((r for r in rows or [] if str(r.get("address", "")).lower() == view["agent_address"].lower()), None)
+        view["on_chain"] = match is not None
+        view["valid_until"] = match.get("validUntil") if match else None
+    return {"address": address, "network": net, "agent": view}
+
+
+@router.post("/logout")
+async def wallet_logout(request: Request, response: Response):
+    require_same_origin(request)
+    store().delete_session(request.cookies.get(COOKIE))
+    response.delete_cookie(COOKIE, path="/api/wallet")
+    return {"ok": True}
+
+
+@router.post("/agent/prepare")
+async def agent_prepare(body: PrepareIn, request: Request):
+    address = require_session(request)
+    _require_signing()
+    net = network()
+    agent_address, private_key = hl_signing.new_agent_key()
+    nonce = int(time.time() * 1000)
+    store().create_pending_agent(address, net, agent_address, private_key, nonce, body.chain_id)
+    typed = hl_signing.approve_agent_typed_data(network=net, agent_address=agent_address, nonce=nonce,
+                                                signature_chain_id=body.chain_id)
+    return {"agent_address": agent_address, "typed_data": typed, "network": net}
+
+
+@router.post("/agent/approve")
+async def agent_approve(body: ApproveIn, request: Request):
+    address = require_session(request)
+    _require_signing()
+    if not _HEX_SIG.match(body.signature or ""):
+        raise HTTPException(status_code=422, detail="Signature must be 65 bytes of hex")
+    net = network()
+    pending = store().pending_agent(address, net)
+    if not pending or time.time() - pending["created_at"] > PENDING_TTL_S:
+        raise HTTPException(status_code=409, detail="No approval in progress. Start again.")
+    typed = hl_signing.approve_agent_typed_data(network=net, agent_address=pending["agent_address"],
+                                                nonce=pending["nonce"], signature_chain_id=pending["signature_chain_id"])
+    try:
+        signer = hl_signing.recover_typed_data(typed, body.signature)
+    except (ValueError, SigningUnavailable) as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    if signer != address:
+        raise HTTPException(status_code=401, detail="Approval was signed by a different wallet")
+    payload = {"action": hl_signing.approve_agent_action(typed), "nonce": pending["nonce"],
+               "signature": hl_signing.split_signature(body.signature)}
+    result = await _hl_post("/exchange", payload)
+    if not isinstance(result, dict) or result.get("status") != "ok":
+        msg = result.get("response") if isinstance(result, dict) else str(result)
+        raise HTTPException(status_code=400, detail=_friendly_hl_error(str(msg)))
+    store().activate_agent(pending["id"])
+    return {"agent": _agent_view(store().active_agent(address, net))}
+
+
+@router.post("/agent/revoke")
+async def agent_revoke(request: Request):
+    address = require_session(request)
+    changed = store().revoke_agents(address, network())
+    return {"revoked": changed, "app_url": hl_signing.NETWORKS[network()]["app"]}

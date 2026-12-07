@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useMemo } from 'react';
 import Header from './components/Header';
 import LandingPage from './components/LandingPage';
 import StrategyRibbon, { StrategyDetailCard } from './components/StrategyRibbon';
@@ -6,16 +6,27 @@ import TradingChart from './components/TradingChart';
 import AlgoExplorer from './components/AlgoExplorer';
 import StrategyDetail from './components/StrategyDetail';
 import RiskCalculator from './components/RiskCalculator';
+import SignalRadar from './components/SignalRadar';
 import { playRetroSound } from './utils/formatters';
-import { Bell, BarChart3, Compass, ShieldCheck, Grid } from 'lucide-react';
+import { Bell, BarChart3, Compass, ShieldCheck, Grid, Wallet } from 'lucide-react';
+import PortfolioDashboard from './components/portfolio/PortfolioDashboard';
 import { API_BASE, getWsUrl } from './config';
 import {
-  normalizeNotification,
-  getClosedTradeEventKey,
-  buildHistoricalTradeNotifications,
-  reconcileClosedTrades,
+  eventFromWsMessage,
+  mergeSignalEvents,
+  pruneLiveEvents,
+  countUnreadEvents,
+  MAX_SIGNAL_EVENTS,
 } from './utils/notificationUtils';
 import { stripLiveState } from './utils/catalogUtils';
+import {
+  loadRadarSettings,
+  saveRadarSettings,
+  shouldNotify,
+  radarNotification,
+  groupEntries,
+  passesSensitivity,
+} from './utils/radar';
 import { stripProContent } from './utils/proAccess';
 import strategiesData from './data/strategiesData.json';
 import strategiesDataEth from './data/strategiesData_eth.json';
@@ -32,7 +43,34 @@ const getRouteMode = (pathname = '/') => {
 };
 
 // Minimal market regime and session state
-const SIGNAL_NOTIFICATIONS_STORAGE_KEY = 'quentra.signal-notifications.v1';
+const SIGNAL_SEEN_STORAGE_KEY = 'quentra.signal-feed.seen-at';
+const SIGNAL_CLEARED_STORAGE_KEY = 'quentra.signal-feed.cleared-at';
+const SIGNAL_FEED_POLL_MS = 10000;
+const RADAR_POLL_MS = 5000;
+const SIGNAL_EVENT_TYPES = new Set([
+  'NEW_SIGNAL',
+  'SIGNAL_EXIT',
+  'POSITION_CLOSED',
+  'BREAKEVEN_LOCKED',
+  'PARTIAL_TAKE_PROFIT',
+]);
+const EMPTY_SIGNAL_FEED = { active: [], standby: [], events: [] };
+
+function readStoredTime(key) {
+  try {
+    return typeof window !== 'undefined' ? window.localStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+
+function storeTime(key, value) {
+  try {
+    if (typeof window !== 'undefined') window.localStorage.setItem(key, value);
+  } catch {
+    // Storage can be unavailable in private browsing; state still updates.
+  }
+}
 
 const DEFAULT_FLOOR_STATE = {
   market_regime: {
@@ -57,9 +95,6 @@ function TradingApp() {
     user?.subscription_status || 'unknown',
     user?.pro_expires_at || 'no-expiry',
   ].join(':');
-  const notificationStorageKey = authIdentity
-    ? `${SIGNAL_NOTIFICATIONS_STORAGE_KEY}.${authIdentity}`
-    : null;
 
   useEffect(() => {
     authTokenRef.current = session?.access_token || null;
@@ -135,96 +170,201 @@ function TradingApp() {
 
   // Active Working Signals (BUY / SELL) & Notification Events
   const [activeSignals, setActiveSignals] = useState([]);
-  const [signalNotifications, setSignalNotifications] = useState([]);
+
+  // Algo activity feed: active/standby algos and activation history from
+  // /api/signals/feed, plus live WebSocket events shown before the next poll.
+  const [signalFeed, setSignalFeed] = useState(EMPTY_SIGNAL_FEED);
+  const [signalFeedState, setSignalFeedState] = useState('loading');
+  const [signalFeedUpdatedAt, setSignalFeedUpdatedAt] = useState(null);
+  const [liveSignalEvents, setLiveSignalEvents] = useState([]);
+  const [signalsSeenAt, setSignalsSeenAt] = useState(() => {
+    const stored = readStoredTime(SIGNAL_SEEN_STORAGE_KEY);
+    if (stored) return stored;
+    const now = new Date().toISOString();
+    storeTime(SIGNAL_SEEN_STORAGE_KEY, now);
+    return now;
+  });
+  const [signalsClearedAt, setSignalsClearedAt] = useState(() => readStoredTime(SIGNAL_CLEARED_STORAGE_KEY));
+  const signalFeedRequestRef = useRef(0);
+  // Feed event keys already seen in this session (null until the first load,
+  // so existing history never triggers banners on page open).
+  const knownSignalKeysRef = useRef(null);
   const activeSignalsRef = useRef([]);
-  const signalNotificationsRef = useRef(signalNotifications);
-  const notificationsOwnerRef = useRef(null);
-  const closedTradeKeysRef = useRef(new Map());
-  const closedTradeNumbersRef = useRef(new Map());
-  const historicalTradeNotificationKeysRef = useRef(new Set());
 
   const replaceActiveSignals = (nextSignals) => {
     activeSignalsRef.current = nextSignals;
     setActiveSignals(nextSignals);
   };
 
-  const appendSignalNotification = (notification) => {
-    const normalized = normalizeNotification(notification);
-    const eventKey = normalized.event_key || [
-      normalized.type,
-      normalized.strategy_id || normalized.strategy,
-      normalized.event_time,
-    ].join(':');
-    setSignalNotifications((previous) => {
-      if (previous.some((item) => item.event_key === eventKey)) return previous;
-      const next = [{ ...normalized, id: eventKey, event_key: eventKey }, ...previous].slice(0, 20);
-      signalNotificationsRef.current = next;
-      return next;
-    });
-  };
-
-  const rememberClosedTrade = (asset, strategyId, trade) => {
-    if (!strategyId || !trade) return '';
-    const stateKey = `${asset || 'BTCUSDT'}:${strategyId}`;
-    const key = getClosedTradeEventKey(asset, strategyId, trade);
-    closedTradeKeysRef.current.set(stateKey, key);
-    if (trade.trade_no !== undefined && trade.trade_no !== null) {
-      closedTradeNumbersRef.current.set(stateKey, String(trade.trade_no));
+  const refreshSignalFeed = async () => {
+    const requestId = ++signalFeedRequestRef.current;
+    const authHeaders = authTokenRef.current
+      ? { Authorization: `Bearer ${authTokenRef.current}` }
+      : undefined;
+    try {
+      const response = await fetch(`${API_BASE}/api/signals/feed?limit=${MAX_SIGNAL_EVENTS}`, { headers: authHeaders });
+      if (requestId !== signalFeedRequestRef.current) return;
+      if (response.status === 401 || response.status === 403) {
+        setSignalFeed(EMPTY_SIGNAL_FEED);
+        setLiveSignalEvents([]);
+        setSignalFeedState('locked');
+        return;
+      }
+      if (!response.ok) throw new Error(`feed ${response.status}`);
+      const data = await response.json();
+      if (requestId !== signalFeedRequestRef.current) return;
+      const feed = {
+        active: Array.isArray(data?.active) ? data.active : [],
+        standby: Array.isArray(data?.standby) ? data.standby : [],
+        events: Array.isArray(data?.events) ? data.events : [],
+      };
+      const known = knownSignalKeysRef.current;
+      if (known) {
+        announceSignalEvents(feed.events.filter((event) => !known.has(event.event_key)));
+      }
+      knownSignalKeysRef.current = new Set(feed.events.map((event) => event.event_key));
+      setSignalFeed(feed);
+      setLiveSignalEvents((previous) => pruneLiveEvents(previous, feed.events));
+      setSignalFeedState('ok');
+      setSignalFeedUpdatedAt(Date.now());
+    } catch {
+      if (requestId === signalFeedRequestRef.current) setSignalFeedState('error');
     }
-    return key;
   };
 
-  const appendClosedTradeNotification = (asset, strategyName, strategyId, trade) => {
-    if (!strategyId || !trade) return false;
-    const stateKey = `${asset || 'BTCUSDT'}:${strategyId}`;
-    const eventKey = getClosedTradeEventKey(asset, strategyId, trade);
-    const previousKey = closedTradeKeysRef.current.get(stateKey);
-    const previousTradeNo = closedTradeNumbersRef.current.get(stateKey);
-    const tradeNo = trade.trade_no !== undefined && trade.trade_no !== null
-      ? String(trade.trade_no)
-      : '';
-    if (previousKey === eventKey || (tradeNo && previousTradeNo === tradeNo)) return false;
+  const announceSignalEvents = (freshEvents) => {
+    if (!freshEvents.length) return;
+    const [latest] = freshEvents;
+    const assetLabel = latest.asset === 'ETHUSDT' ? 'ETH' : 'BTC';
+    let banner;
+    if (freshEvents.length > 1) {
+      playRetroSound('signal');
+      banner = {
+        title: `${freshEvents.length} NEW ALGO EVENTS`,
+        strategy: freshEvents
+          .slice(0, 3)
+          .map((event) => `${event.strategy_name} ${event.type === 'ALGO_ACTIVATED' ? 'ACTIVE' : 'INACTIVE'}`)
+          .join(' · '),
+        price: latest.price,
+      };
+    } else if (latest.type === 'ALGO_ACTIVATED') {
+      playRetroSound('signal');
+      banner = {
+        title: `ALGO ACTIVE: ${latest.strategy_name} ${latest.action} (${assetLabel})`,
+        strategy: `Entry @ $${Number(latest.price || 0).toLocaleString()}`,
+        price: latest.price,
+      };
+    } else {
+      playRetroSound('alert');
+      const pnl = Number(latest.pnl_pct);
+      banner = {
+        title: `ALGO INACTIVE: ${latest.strategy_name} closed (${assetLabel})`,
+        strategy: `Exit @ $${Number(latest.price || 0).toLocaleString()}${
+          Number.isFinite(pnl) ? ` · PnL ${pnl > 0 ? '+' : ''}${pnl.toFixed(2)}%` : ''
+        }`,
+        price: latest.price,
+      };
+    }
+    setBannerAlert(banner);
+    setTimeout(() => setBannerAlert(null), 7000);
+  };
 
-    rememberClosedTrade(asset, strategyId, trade);
-    appendSignalNotification({
-      type: 'SIGNAL_EXIT',
-      title: `POSITION CLOSED: ${strategyName || ''}`,
-      strategy: strategyName || '',
-      strategy_id: strategyId,
-      reason: trade.reason || trade.exit_reason || 'Market Exit',
-      pnl: trade.net_return_pct !== undefined
-        ? `${trade.net_return_pct > 0 ? '+' : ''}${trade.net_return_pct}%`
-        : '',
-      price: trade.exit_price,
-      exit_time: trade.exit_time,
-      event_time: trade.exit_time,
-      event_key: eventKey,
-    });
-    return true;
+  const pushLiveSignalEvent = (event) => {
+    if (!event?.event_key) return;
+    setLiveSignalEvents((previous) => (
+      previous.some((item) => item.event_key === event.event_key)
+        ? previous
+        : [event, ...previous].slice(0, MAX_SIGNAL_EVENTS)
+    ));
+  };
+
+
+  const markSignalsSeen = () => {
+    const now = new Date().toISOString();
+    setSignalsSeenAt(now);
+    storeTime(SIGNAL_SEEN_STORAGE_KEY, now);
+  };
+
+  const clearSignalEvents = () => {
+    const now = new Date().toISOString();
+    setSignalsClearedAt(now);
+    storeTime(SIGNAL_CLEARED_STORAGE_KEY, now);
+    markSignalsSeen();
   };
 
   activeSignalsRef.current = activeSignals;
-  signalNotificationsRef.current = signalNotifications;
 
-  useEffect(() => {
-    if (
-      typeof window === 'undefined'
-      || !notificationStorageKey
-      || notificationsOwnerRef.current !== notificationStorageKey
-    ) return;
+  // Signal Radar: public proximity data for every algo, polled every few
+  // seconds and refreshed immediately on radar / activity pushes.
+  const [radarData, setRadarData] = useState(null);
+  const [radarState, setRadarState] = useState('loading');
+  const [radarSettings, setRadarSettings] = useState(() => loadRadarSettings());
+  const radarSettingsRef = useRef(radarSettings);
+  const knownRadarKeysRef = useRef(null);
+  const radarRequestRef = useRef(0);
+
+  const updateRadarSettings = (next) => {
+    radarSettingsRef.current = next;
+    setRadarSettings(next);
+    saveRadarSettings(next);
+  };
+
+  const refreshRadar = async () => {
+    const requestId = ++radarRequestRef.current;
     try {
-      if (signalNotifications.length === 0) {
-        window.localStorage.removeItem(notificationStorageKey);
-        return;
+      const response = await fetch(`${API_BASE}/api/signals/radar?events=40`);
+      if (!response.ok) throw new Error(`radar ${response.status}`);
+      const data = await response.json();
+      if (requestId !== radarRequestRef.current) return;
+      const events = Array.isArray(data?.events) ? data.events : [];
+      const known = knownRadarKeysRef.current;
+      if (known) {
+        const fresh = events.filter((e) => !known.has(e.event_key) && shouldNotify(e, radarSettingsRef.current));
+        if (fresh.length) {
+          const note = radarNotification(fresh[0]);
+          playRetroSound(fresh[0].event === 'EXIT_NEAR' ? 'alert' : 'select');
+          setBannerAlert({
+            title: fresh.length > 1 ? `${fresh.length} RADAR ALERTS · ${note.title}` : note.title,
+            strategy: note.detail,
+            price: fresh[0].level,
+          });
+          setTimeout(() => setBannerAlert(null), 7000);
+        }
       }
-      window.localStorage.setItem(
-        notificationStorageKey,
-        JSON.stringify(signalNotifications.slice(0, 20)),
-      );
+      knownRadarKeysRef.current = new Set(events.map((e) => e.event_key));
+      setRadarData(data);
+      setRadarState('ok');
     } catch {
-      // Browser storage can be unavailable in private or restricted contexts.
+      if (requestId === radarRequestRef.current) setRadarState('error');
     }
-  }, [signalNotifications, notificationStorageKey]);
+  };
+
+  const radarEvents = useMemo(
+    () => (radarData?.events || [])
+      .filter((e) => shouldNotify(e, radarSettings))
+      .map((e) => ({ ...e, strategy_name: radarNotification(e).title })),
+    [radarData, radarSettings],
+  );
+
+  const nearEntryGroups = useMemo(() => {
+    const out = [];
+    Object.entries(radarData?.assets || {}).forEach(([asset, data]) => {
+      groupEntries(data.entries || [], asset)
+        .filter((g) => g.state === 'armed' && passesSensitivity(
+          g.distance_atr <= 0.5 ? 'tight' : g.distance_atr <= 1 ? 'normal' : g.distance_atr <= 2 ? 'early' : null,
+          radarSettings.sensitivity,
+        ))
+        .forEach((g) => out.push(g));
+    });
+    return out;
+  }, [radarData, radarSettings]);
+
+  const signalEvents = useMemo(() => {
+    const clearedAt = signalsClearedAt ? Date.parse(signalsClearedAt) : 0;
+    return mergeSignalEvents(signalFeed.events, [...liveSignalEvents, ...radarEvents])
+      .filter((event) => !clearedAt || Date.parse(event.event_time) > clearedAt);
+  }, [signalFeed.events, liveSignalEvents, radarEvents, signalsClearedAt]);
+  const unreadSignalCount = countUnreadEvents(signalEvents, signalsSeenAt);
 
   // Theme Management (Light Mode is Default)
   const [theme, setTheme] = useState(() => {
@@ -298,6 +438,10 @@ function TradingApp() {
   const directBinanceWsRef = useRef(null);
   const lastWsTickTimeRef = useRef(0);
   const liveRefreshIdRef = useRef(0);
+  // Catalog loads are large (full trade logs). Only a newer catalog request,
+  // an asset switch or an auth change may supersede one; frequent signal-only
+  // refreshes must not discard an in-flight Pro catalog.
+  const catalogRefreshIdRef = useRef(0);
   const authBoundaryRef = useRef('anonymous');
   const selectedStrategyRef = useRef(selectedStrategyId);
   useEffect(() => {
@@ -308,6 +452,7 @@ function TradingApp() {
   const refreshLiveState = async (asset, replaceCatalog = true) => {
     const symbol = asset || selectedAssetRef.current;
     const refreshId = ++liveRefreshIdRef.current;
+    const catalogRefreshId = replaceCatalog ? ++catalogRefreshIdRef.current : catalogRefreshIdRef.current;
     const requestAuthBoundary = authBoundaryRef.current;
     const authHeaders = authTokenRef.current
       ? { Authorization: `Bearer ${authTokenRef.current}` }
@@ -324,17 +469,22 @@ function TradingApp() {
       && authBoundaryRef.current === requestAuthBoundary
       && selectedAssetRef.current === symbol
     );
+    const isCurrentCatalog = () => (
+      catalogRefreshId === catalogRefreshIdRef.current
+      && authBoundaryRef.current === requestAuthBoundary
+      && selectedAssetRef.current === symbol
+    );
 
     let catalogApplied = false;
     let fetchedCatalog = null;
     const catalogAuthorizationFailed = replaceCatalog
       && strategiesResult.status === 'fulfilled'
       && [401, 403].includes(strategiesResult.value?.status);
-    if (replaceCatalog && strategiesResult.status === 'fulfilled' && strategiesResult.value?.ok && isCurrentRefresh()) {
+    if (replaceCatalog && strategiesResult.status === 'fulfilled' && strategiesResult.value?.ok && isCurrentCatalog()) {
       try {
         const contentType = strategiesResult.value.headers.get('content-type') || '';
         const catalog = contentType.includes('application/json') ? await strategiesResult.value.json() : null;
-        if (isCurrentRefresh() && Array.isArray(catalog) && catalog.length > 0) {
+        if (isCurrentCatalog() && Array.isArray(catalog) && catalog.length > 0) {
           const safeCatalog = catalog.map((strategy) => (
             strategy?.entitlements?.strategy_logic === true
               && strategy?.entitlements?.execution_parameters === true
@@ -352,7 +502,7 @@ function TradingApp() {
         catalogApplied = false;
       }
     }
-    if (replaceCatalog && isCurrentRefresh() && !catalogApplied && (catalogSymbolRef.current !== symbol || catalogAuthorizationFailed)) {
+    if (replaceCatalog && isCurrentCatalog() && !catalogApplied && (catalogSymbolRef.current !== symbol || catalogAuthorizationFailed)) {
       // A matching 401/403 must never leave the previous Pro snapshot visible.
       const fallbackCatalog = stripLiveState(symbol === 'ETHUSDT' ? strategiesDataEth : strategiesData);
       setStrategies(fallbackCatalog);
@@ -389,20 +539,6 @@ function TradingApp() {
       if (isCurrentRefresh() && Array.isArray(data?.strategies)) {
         const price = data.current_price || (symbol === 'ETHUSDT' ? data.current_eth_price : data.current_btc_price);
         const hasProTelemetry = data?.entitlements?.execution_parameters === true;
-        if (!hasProTelemetry) {
-          signalNotificationsRef.current = [];
-          setSignalNotifications([]);
-          closedTradeKeysRef.current.clear();
-          closedTradeNumbersRef.current.clear();
-          historicalTradeNotificationKeysRef.current.clear();
-          if (typeof window !== 'undefined' && notificationStorageKey) {
-            try {
-              window.localStorage.removeItem(notificationStorageKey);
-            } catch {
-              // In-memory state is already cleared if storage is unavailable.
-            }
-          }
-        }
         const nextSignals = hasProTelemetry
           ? data.strategies
             .filter((strategy) => (
@@ -432,85 +568,6 @@ function TradingApp() {
             }))
           : [];
 
-        const telemetryStrategy = data.strategies.find(
-          (strategy) => strategy.strategy_id === selectedStrategyRef.current,
-        );
-        const catalogStrategy = (fetchedCatalog || []).find(
-          (strategy) => strategy.id === selectedStrategyRef.current,
-        );
-        const historicalStrategy = (telemetryStrategy || catalogStrategy)
-          ? {
-              ...(catalogStrategy || {}),
-              ...(telemetryStrategy || {}),
-              strategy_id: telemetryStrategy?.strategy_id || catalogStrategy?.id,
-              trades: [
-                ...(catalogStrategy?.trades || []),
-                ...(telemetryStrategy?.trades || []),
-              ],
-            }
-          : null;
-        if (hasProTelemetry) {
-          buildHistoricalTradeNotifications(symbol, historicalStrategy).forEach((event) => {
-            if (historicalTradeNotificationKeysRef.current.has(event.event_key)) return;
-            historicalTradeNotificationKeysRef.current.add(event.event_key);
-            if (event.type === 'SIGNAL_EXIT') {
-              appendClosedTradeNotification(
-                symbol,
-                event.strategy,
-                event.strategy_id,
-                event.trade,
-              );
-            } else {
-              appendSignalNotification(event);
-            }
-          });
-        }
-
-        const previousByStrategy = new Map(
-          activeSignalsRef.current
-            .filter((signal) => signal.asset === symbol)
-            .map((signal) => [signal.strategy_id, signal])
-        );
-        const nextByStrategy = new Map(nextSignals.map((signal) => [signal.strategy_id, signal]));
-
-        nextSignals.forEach((signal) => {
-          const previous = previousByStrategy.get(signal.strategy_id);
-          const isNewEntry = !previous || (
-            signal.entry_time && previous.entry_time && signal.entry_time !== previous.entry_time
-          );
-          if (isNewEntry) {
-            appendSignalNotification({
-              type: 'NEW_SIGNAL',
-              title: previous ? `NEW ENTRY: ${signal.action} SIGNAL` : `ACTIVE ENTRY RECOVERED: ${signal.action}`,
-              strategy: signal.strategy_name,
-              strategy_id: signal.strategy_id,
-              direction: signal.direction,
-              price: signal.entry_price,
-              stop_loss: signal.stop_loss,
-              entry_time: signal.entry_time,
-              event_time: signal.entry_time,
-              event_key: `NEW_SIGNAL:${symbol}:${signal.strategy_id}:${signal.entry_time || signal.entry_price}`,
-            });
-          }
-        });
-
-        const newlyClosedTrades = hasProTelemetry
-          ? reconcileClosedTrades(
-            symbol,
-            data.strategies,
-            closedTradeKeysRef.current,
-            closedTradeNumbersRef.current,
-          )
-          : [];
-        newlyClosedTrades.forEach((event) => {
-          appendClosedTradeNotification(
-            symbol,
-            event.strategy_name,
-            event.strategy_id,
-            event.trade,
-          );
-        });
-
         replaceActiveSignals([
           ...activeSignalsRef.current.filter((signal) => signal.asset !== symbol),
           ...nextSignals,
@@ -522,6 +579,7 @@ function TradingApp() {
   useEffect(() => {
     authBoundaryRef.current = authBoundaryKey;
     liveRefreshIdRef.current += 1;
+    catalogRefreshIdRef.current += 1;
 
     const symbol = selectedAssetRef.current;
     setStrategies(stripLiveState(symbol === 'ETHUSDT' ? strategiesDataEth : strategiesData));
@@ -530,27 +588,16 @@ function TradingApp() {
     replaceActiveSignals([]);
     setLiveKline(null);
     setBannerAlert(null);
-    closedTradeKeysRef.current.clear();
-    closedTradeNumbersRef.current.clear();
-    historicalTradeNotificationKeysRef.current.clear();
-
-    const previousNotificationStorageKey = notificationsOwnerRef.current;
-    notificationsOwnerRef.current = notificationStorageKey;
-    if (typeof window !== 'undefined') {
-      try {
-        window.localStorage.removeItem(SIGNAL_NOTIFICATIONS_STORAGE_KEY);
-        if (previousNotificationStorageKey) {
-          window.localStorage.removeItem(previousNotificationStorageKey);
-        }
-      } catch {
-        // Storage cleanup is best-effort; in-memory state is still cleared below.
-      }
-    }
-    signalNotificationsRef.current = [];
-    setSignalNotifications([]);
+    // A new identity must never see the previous identity's algo activity.
+    signalFeedRequestRef.current += 1;
+    knownSignalKeysRef.current = null;
+    setSignalFeed(EMPTY_SIGNAL_FEED);
+    setLiveSignalEvents([]);
+    setSignalFeedState('loading');
 
     if (isAuthenticated) {
       refreshLiveState(symbol);
+      refreshSignalFeed();
     }
   }, [authBoundaryKey, isAuthenticated]);
 
@@ -661,9 +708,19 @@ function TradingApp() {
       refreshLiveState(selectedAssetRef.current, false);
     }, 15000);
 
+    // Near-real-time fallback for algo activity: live events arrive over the
+    // WebSocket at candle close; this poll repairs anything a sleeping tab or
+    // dropped socket missed.
+    refreshSignalFeed();
+    const signalFeedInterval = setInterval(refreshSignalFeed, SIGNAL_FEED_POLL_MS);
+    refreshRadar();
+    const radarInterval = setInterval(refreshRadar, RADAR_POLL_MS);
+
     return () => {
       clearInterval(tickerPollInterval);
       clearInterval(liveStateSyncInterval);
+      clearInterval(signalFeedInterval);
+      clearInterval(radarInterval);
     };
   }, []);
 
@@ -777,6 +834,7 @@ function TradingApp() {
         // Reconcile state after every reconnect in case a signal event was
         // emitted while this browser was offline.
         refreshLiveState(selectedAssetRef.current, true);
+        refreshSignalFeed();
       };
 
       ws.onmessage = (event) => {
@@ -818,146 +876,25 @@ function TradingApp() {
             if (msg.symbol === selectedAssetRef.current && msg.candle) {
               setLiveKline({ ...msg, asset: msg.symbol });
             }
-          } else if (msg.type === 'NEW_SIGNAL') {
-            playRetroSound('signal');
-            const asset = msg.asset || msg.ticket?.asset || 'BTCUSDT';
-            const direction = msg.ticket?.direction || 'LONG';
-            const action = direction === 'LONG' ? 'BUY' : 'SELL';
-            const sigId = msg.ticket?.strategy_id || `sig-${Date.now()}`;
-            const newSig = {
-              id: `${asset}-${sigId}`,
-              asset,
-              strategy_id: msg.ticket?.strategy_id,
-              strategy_name: msg.ticket?.strategy_name || 'Autonomous Strategy',
-              timeframe: msg.ticket?.timeframe || '1h',
-              direction: direction,
-              action: action,
-              entry_price: msg.ticket?.entry_price || msg.ticket?.current_price,
-              current_price: msg.ticket?.current_price || msg.ticket?.entry_price,
-              entry_time: msg.ticket?.entry_time || msg.candle_time,
-              floating_pnl_pct: 0.0,
-              stop_loss: msg.ticket?.stop_loss,
-              be_active: msg.ticket?.be_active || false,
-              partial_taken: msg.ticket?.partial_taken || false,
-              partial_take_profit: msg.ticket?.partial_take_profit,
-              take_profit: msg.ticket?.take_profit,
-              timestamp: msg.ticket?.entry_time || msg.candle_time || msg.timestamp,
-              status: 'IN_POSITION',
-            };
+          } else if (msg.type === 'RADAR_EVENT') {
+            refreshRadar();
+          } else if (msg.type === 'SIGNAL_ACTIVITY') {
+            // Content-free ping: an algo just switched on/off. Pull the
+            // authorized feed now instead of waiting for the next poll.
+            refreshSignalFeed();
+            refreshRadar();
+            refreshLiveState(selectedAssetRef.current, false);
+          } else if (SIGNAL_EVENT_TYPES.has(msg.type)) {
+            // Simulated pixel-floor tickets are demos, not engine positions.
+            if (msg.simulated) return;
+            const event = eventFromWsMessage(msg);
+            pushLiveSignalEvent(event);
+            refreshSignalFeed();
+            const asset = event?.asset || msg.asset || 'BTCUSDT';
             if (asset === selectedAssetRef.current) {
-              replaceActiveSignals([
-                newSig,
-                ...activeSignalsRef.current.filter((s) => s.strategy_id !== newSig.strategy_id || s.asset !== asset),
-              ]);
-              refreshLiveState(asset);
+              refreshLiveState(asset, msg.type === 'NEW_SIGNAL' || msg.type === 'SIGNAL_EXIT');
             }
-            appendSignalNotification({
-              type: 'NEW_SIGNAL',
-              title: `AUTONOMOUS ${action} SIGNAL`,
-              strategy: newSig.strategy_name,
-              strategy_id: newSig.strategy_id,
-              direction,
-              price: newSig.entry_price,
-              stop_loss: newSig.stop_loss,
-              entry_time: newSig.entry_time,
-              event_time: newSig.entry_time,
-              event_key: `NEW_SIGNAL:${asset}:${newSig.strategy_id}:${newSig.entry_time || newSig.entry_price}`,
-            });
-            setBannerAlert({
-              title: `AUTONOMOUS ${direction} SIGNAL DISPATCHED!`,
-              strategy: `${msg.ticket?.strategy_name} @ $${Number(msg.ticket?.entry_price || 0).toLocaleString()} (SL: $${Number(msg.ticket?.stop_loss || 0).toLocaleString()})`,
-              price: msg.ticket?.entry_price,
-            });
-            setTimeout(() => setBannerAlert(null), 7000);
-          } else if (msg.type === 'PARTIAL_TAKE_PROFIT') {
-            const asset = msg.asset || 'BTCUSDT';
-            if (asset === selectedAssetRef.current && msg.strategy_id) {
-              replaceActiveSignals(
-                activeSignalsRef.current.map((s) =>
-                  s.strategy_id === msg.strategy_id
-                    ? {
-                        ...s,
-                        stop_loss: msg.new_stop_loss,
-                        be_active: Boolean(msg.be_locked),
-                        partial_taken: true,
-                        partial_pct: msg.partial_pct,
-                      }
-                    : s
-                )
-              );
-              refreshLiveState(asset, false);
-            }
-            appendSignalNotification({
-              type: 'PARTIAL_TAKE_PROFIT',
-              title: `PARTIAL TAKE PROFIT: ${msg.strategy_name || ''}`,
-              strategy: msg.strategy_name || '',
-              strategy_id: msg.strategy_id,
-              price: msg.price,
-              partial_pct: msg.partial_pct,
-              new_stop_loss: msg.new_stop_loss,
-              event_time: msg.timestamp || msg.candle_time,
-              event_key: `PARTIAL_TAKE_PROFIT:${asset}:${msg.strategy_id}:${msg.price || msg.timestamp || Date.now()}`,
-            });
-          } else if (msg.type === 'POSITION_CLOSED') {
-            // Some close flows emit POSITION_CLOSED without a follow-up SIGNAL_EXIT.
-            // Materialize it here; the stable trade identity suppresses a later duplicate.
-            const asset = msg.asset || msg.trade?.asset || 'BTCUSDT';
-            const closedTrade = msg.trade
-              ? { ...msg.trade, exit_time: msg.trade.exit_time || msg.candle_time || msg.timestamp }
-              : null;
-            if (msg.strategy_id && asset === selectedAssetRef.current) {
-              replaceActiveSignals(activeSignalsRef.current.filter((s) => s.strategy_id !== msg.strategy_id || s.asset !== asset));
-              refreshLiveState(asset, false);
-            }
-            appendClosedTradeNotification(asset, msg.strategy_name, msg.strategy_id, closedTrade);
-          } else if (msg.type === 'SIGNAL_EXIT') {
-            playRetroSound('alert');
-            const asset = msg.asset || 'BTCUSDT';
-            const pnl = msg.trade?.net_return_pct;
-            const pnlStr = pnl !== undefined ? `${pnl > 0 ? '+' : ''}${pnl}%` : '';
-            if (msg.strategy_id && asset === selectedAssetRef.current) {
-              replaceActiveSignals(activeSignalsRef.current.filter((s) => s.strategy_id !== msg.strategy_id || s.asset !== asset));
-              refreshLiveState(asset);
-            }
-            const closedTrade = msg.trade
-              ? { ...msg.trade, exit_time: msg.trade.exit_time || msg.candle_time || msg.timestamp }
-              : null;
-            appendClosedTradeNotification(asset, msg.strategy_name, msg.strategy_id, closedTrade);
-            setBannerAlert({
-              title: `AUTONOMOUS POSITION CLOSED: ${msg.strategy_name || ''}`,
-              strategy: `Exit Reason: ${msg.trade?.reason || 'Market'} | PnL: ${pnlStr}`,
-              price: msg.trade?.exit_price,
-            });
-            setTimeout(() => setBannerAlert(null), 7000);
-          } else if (msg.type === 'BREAKEVEN_LOCKED') {
-            playRetroSound('select');
-            const asset = msg.asset || 'BTCUSDT';
-            if (asset === selectedAssetRef.current) {
-              replaceActiveSignals(
-                activeSignalsRef.current.map((s) =>
-                  s.strategy_id === msg.strategy_id
-                    ? { ...s, stop_loss: msg.new_stop_loss, be_active: true }
-                    : s
-                )
-              );
-              refreshLiveState(asset);
-            }
-            appendSignalNotification({
-              type: 'BREAKEVEN_LOCKED',
-              title: `DYNAMIC BREAKEVEN ENGAGED`,
-              strategy: msg.strategy_name || '',
-              strategy_id: msg.strategy_id,
-              price: msg.price,
-              new_stop_loss: msg.new_stop_loss,
-              event_time: msg.timestamp || msg.candle_time,
-              event_key: `BREAKEVEN_LOCKED:${asset}:${msg.strategy_id}:${msg.price || msg.timestamp || Date.now()}`,
-            });
-            setBannerAlert({
-              title: `DYNAMIC BREAKEVEN ENGAGED!`,
-              strategy: `${msg.strategy_name}: Stop Loss advanced to $${Number(msg.new_stop_loss || 0).toLocaleString()} (+0.2% locked)`,
-              price: msg.price,
-            });
-            setTimeout(() => setBannerAlert(null), 5000);
+            // Banners are raised from the feed refresh (announceSignalEvents).
           }
         } catch (err) {
           console.error('Error handling WS message:', err);
@@ -1080,108 +1017,16 @@ function TradingApp() {
     setIsDetailOpen(true);
   };
 
-  // Dispatch simulated test signal
-  const handleSimulateSignal = () => {
-    const authHeaders = authTokenRef.current
-      ? { Authorization: `Bearer ${authTokenRef.current}` }
-      : undefined;
-    fetch(`${API_BASE}/api/floor/simulate-signal?strategy_id=${selectedStrategyId}&symbol=${selectedAssetRef.current}`, {
-      method: 'POST',
-      headers: authHeaders,
-    })
-      .then((response) => {
-        if (!response.ok) throw new Error('Simulation request failed');
-        return response.json();
-      })
-      .then((data) => {
-        const ticket = data.ticket;
-        if (ticket) {
-          playRetroSound('signal');
-          const direction = ticket.direction || 'LONG';
-          const action = direction === 'LONG' ? 'BUY' : 'SELL';
-          const newSig = {
-            id: ticket.strategy_id || `sig-${Date.now()}`,
-            strategy_id: ticket.strategy_id,
-            strategy_name: ticket.strategy_name,
-            timeframe: ticket.timeframe || '1h',
-            direction: direction,
-            action: action,
-            entry_price: ticket.entry_price || ticker.price,
-            current_price: ticker.price,
-            floating_pnl_pct: 0.0,
-            stop_loss: ticket.stop_loss,
-            take_profit: ticket.take_profit,
-            entry_time: ticket.entry_time,
-            event_time: ticket.entry_time,
-            status: 'IN_POSITION',
-          };
-          replaceActiveSignals([newSig, ...activeSignalsRef.current.filter((s) => s.strategy_id !== newSig.strategy_id)]);
-          appendSignalNotification({
-            type: 'NEW_SIGNAL',
-            title: `AUTONOMOUS ${action} SIGNAL`,
-            strategy: newSig.strategy_name,
-            strategy_id: newSig.strategy_id,
-            direction,
-            price: newSig.entry_price,
-            stop_loss: newSig.stop_loss,
-            entry_time: newSig.entry_time,
-            event_time: newSig.entry_time,
-            event_key: `NEW_SIGNAL:${selectedAssetRef.current}:${newSig.strategy_id}:${newSig.entry_time || newSig.entry_price}`,
-          });
-        }
-      })
-      .catch(() => {
-        setBannerAlert({
-          title: 'SIMULATION UNAVAILABLE',
-          strategy: 'Verified Pro access is required.',
-        });
-        setTimeout(() => setBannerAlert(null), 6000);
-      });
-  };
-
-  // Close active signal
-  const handleCloseSignal = async (strategyId) => {
-    playRetroSound('alert');
-    try {
-      const authHeaders = authTokenRef.current
-        ? { Authorization: `Bearer ${authTokenRef.current}` }
-        : undefined;
-      const response = await fetch(`${API_BASE}/api/signals/close?strategy_id=${encodeURIComponent(strategyId)}&symbol=${selectedAssetRef.current}`, {
-        method: 'POST',
-        headers: authHeaders,
-      });
-      if (!response.ok) throw new Error('Close request failed');
-      await refreshLiveState(selectedAssetRef.current);
-    } catch (error) {
-      return;
+  // Focus an algo from the notification bell, switching asset when needed.
+  const handleFocusAlgo = (strategyId, asset) => {
+    if (!strategyId) return;
+    selectedStrategyRef.current = strategyId;
+    if (asset && asset !== selectedAssetRef.current) {
+      setSelectedStrategyId(strategyId);
+      handleSelectAsset(asset);
+    } else {
+      handleSelectStrategy(strategyId);
     }
-    const sig = activeSignalsRef.current.find((s) => s.strategy_id === strategyId);
-    if (sig) {
-      const manualExitTime = Date.now();
-      const isBuy = sig.action === 'BUY' || sig.direction === 'LONG';
-      const floating = isBuy
-        ? ((ticker.price - sig.entry_price) / sig.entry_price) * 100
-        : ((sig.entry_price - ticker.price) / sig.entry_price) * 100;
-      const pnlStr = `${floating >= 0 ? '+' : ''}${floating.toFixed(2)}%`;
-      appendSignalNotification({
-        type: 'SIGNAL_EXIT',
-        title: `POSITION CLOSED: ${sig.strategy_name}`,
-        strategy: sig.strategy_name,
-        strategy_id: strategyId,
-        reason: 'Manual Exit via Bell Menu',
-        pnl: pnlStr,
-        price: ticker.price,
-        event_time: manualExitTime,
-        event_key: `SIGNAL_EXIT:${selectedAssetRef.current}:${strategyId}:manual-${manualExitTime}`,
-      });
-      setBannerAlert({
-        title: `POSITION CLOSED: ${sig.strategy_name}`,
-        strategy: `Return: ${pnlStr} @ $${Number(ticker.price).toLocaleString()}`,
-        price: ticker.price,
-      });
-      setTimeout(() => setBannerAlert(null), 5000);
-    }
-    replaceActiveSignals(activeSignalsRef.current.filter((s) => s.strategy_id !== strategyId));
   };
 
   // Synchronize top header label with chart's latest candle close if no live WS ticks have arrived recently
@@ -1281,21 +1126,18 @@ function TradingApp() {
         floor={floor}
         theme={theme}
         onToggleTheme={toggleTheme}
-        onSimulateSignal={handleSimulateSignal}
-        activeSignals={activeSignals}
-        notifications={signalNotifications}
-        onSelectStrategy={handleSelectStrategy}
-        onCloseSignal={handleCloseSignal}
-        onClearNotifications={() => {
-          signalNotificationsRef.current = [];
-          setSignalNotifications([]);
-          try {
-            if (notificationStorageKey) {
-              window.localStorage.removeItem(notificationStorageKey);
-            }
-          } catch {
-            // Browser storage can be unavailable in private or restricted contexts.
-          }
+        signalCenter={{
+          activeAlgos: signalFeed.active,
+          standbyAlgos: signalFeed.standby,
+          events: signalEvents,
+          unreadCount: unreadSignalCount,
+          feedState: signalFeedState,
+          lastUpdated: signalFeedUpdatedAt,
+          tickersMap,
+          onFocusAlgo: handleFocusAlgo,
+          nearEntries: nearEntryGroups,
+          onOpen: markSignalsSeen,
+          onClear: clearSignalEvents,
         }}
         onGoToLanding={handleGoToLanding}
         selectedAsset={selectedAsset}
@@ -1372,6 +1214,16 @@ function TradingApp() {
               <span className="sm:hidden">Risk</span>
               <span className="hidden sm:inline">Risk Gate</span>
             </button>
+            <button
+              onClick={() => {
+                playRetroSound('select');
+                setActiveView('portfolio');
+              }}
+              className={`apple-segmented-item flex-1 sm:flex-none justify-center ${activeView === 'portfolio' ? 'active' : ''}`}
+            >
+              <Wallet className="w-3.5 h-3.5" />
+              <span>Portfolio</span>
+            </button>
           </div>
 
           <div className="text-xs text-apple-dim hidden sm:block">
@@ -1395,6 +1247,20 @@ function TradingApp() {
           </section>
         )}
 
+        {/* Signal Radar: proximity to entry / exit for every algo */}
+        {(activeView === 'all' || activeView === 'chart') && (
+          <section className="relative z-20">
+            <SignalRadar
+              radar={radarData}
+              radarState={radarState}
+              selectedAsset={selectedAsset}
+              settings={radarSettings}
+              onSettingsChange={updateRadarSettings}
+              onFocusAlgo={handleFocusAlgo}
+            />
+          </section>
+        )}
+
         {/* Section 2: Interactive Candlestick Chart with Strategy Markers Overlay */}
         {(activeView === 'all' || activeView === 'chart') && (
           <section>
@@ -1409,6 +1275,10 @@ function TradingApp() {
               activeSignals={activeSignals}
               symbol={selectedAsset}
               liveKline={liveKline}
+              radarRow={[
+                ...(radarData?.assets?.[selectedAsset]?.entries || []),
+                ...(radarData?.assets?.[selectedAsset]?.exits || []),
+              ].find((row) => row.strategy_id === selectedStrategyId) || null}
             />
           </section>
         )}
@@ -1435,6 +1305,7 @@ function TradingApp() {
               selectedStrategyId={selectedStrategyId}
               onSelectStrategy={handleSelectStrategy}
               onOpenDetail={handleOpenDetail}
+              selectedAsset={selectedAsset}
             />
           </section>
         )}
@@ -1452,6 +1323,12 @@ function TradingApp() {
           </section>
         )}
 
+        {activeView === 'portfolio' && (
+          <section>
+            <PortfolioDashboard />
+          </section>
+        )}
+
       </main>
 
       {/* Modal: Strategy Parameter Matrix & Full Trade Log */}
@@ -1461,6 +1338,7 @@ function TradingApp() {
         onClose={() => setIsDetailOpen(false)}
         onSelectStrategy={handleSelectStrategy}
         selectedAsset={selectedAsset}
+        catalogStrategies={strategies}
       />
 
       <Footer status={status} />

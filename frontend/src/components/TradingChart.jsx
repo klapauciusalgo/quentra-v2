@@ -119,6 +119,39 @@ function calculateRsiData(candles, period = 14, maPeriod = 9) {
   return { rsi: rsiValues, ma: maValues, levels };
 }
 
+
+// Candlestick palette (monochrome). Exported for tests.
+export const CANDLE_COLORS = {
+  light: {
+    upColor: '#FFFFFF',
+    downColor: '#111111',
+    borderUpColor: '#111111',
+    borderDownColor: '#111111',
+    wickUpColor: '#111111',
+    wickDownColor: '#111111',
+  },
+  dark: {
+    upColor: '#F5F5F7',
+    downColor: '#000000',
+    borderUpColor: '#F5F5F7',
+    borderDownColor: '#A1A1A6',
+    wickUpColor: '#A1A1A6',
+    wickDownColor: '#A1A1A6',
+  },
+};
+
+// Last-price line and label: blue, so it stays visible over white and black candles.
+export const PRICE_LINE_COLOR = { light: '#0071E3', dark: '#0A84FF' };
+
+// Volume bars follow the candles: light bars for up candles, dark bars for down candles.
+export const VOLUME_COLORS = {
+  light: { up: 'rgba(17, 17, 17, 0.14)', down: 'rgba(17, 17, 17, 0.55)' },
+  dark: { up: 'rgba(245, 245, 247, 0.42)', down: 'rgba(161, 161, 166, 0.16)' },
+};
+
+export const volumeColor = (candle, isDark) =>
+  VOLUME_COLORS[isDark ? 'dark' : 'light'][candle.close >= candle.open ? 'up' : 'down'];
+
 export default function TradingChart({ 
   timeframe = '30m', 
   onTimeframeChange, 
@@ -131,6 +164,7 @@ export default function TradingChart({
   activeSignals = [],
   symbol = 'BTCUSDT',
   liveKline = null,
+  radarRow = null,
 }) {
   const isDark = theme === 'dark';
   const chartContainerRef = useRef(null);
@@ -146,6 +180,7 @@ export default function TradingChart({
   const rsiLabelRef = useRef(null);
   const markersPrimitiveRef = useRef(null);
   const priceLinesRef = useRef([]);
+  const radarLinesRef = useRef([]);
   const shouldResetViewportRef = useRef(true);
   const candlesRef = useRef([]);
 
@@ -318,8 +353,8 @@ export default function TradingChart({
 
   const [visibleMAs, setVisibleMAs] = useState({
     ma8: false,
-    ma25: true,
-    ma50: true,
+    ma25: false, // Default inactive per user request (Dec 2026)
+    ma50: false, // Default inactive per user request (Dec 2026)
     ma55: false, // Default inactive per user request
     ma111: false, // Default inactive per user request
     volume: true
@@ -458,6 +493,43 @@ export default function TradingChart({
       return next.sort((a, b) => Number(a.time) - Number(b.time));
     });
   }, [liveKline, symbol, timeframe]);
+
+  // Signal Radar levels for the selected algo (separate from trade lines)
+  useEffect(() => {
+    const series = candleSeriesRef.current;
+    radarLinesRef.current.forEach((line) => {
+      try { series?.removePriceLine(line); } catch (e) {}
+    });
+    radarLinesRef.current = [];
+    if (!series || !radarRow) return;
+    const fmt = (v) => `$${Number(v).toLocaleString('en-US', { maximumFractionDigits: 2 })}`;
+    const lines = [];
+    if (radarRow.mode === 'entry' && radarRow.level && ['armed', 'blocked'].includes(radarRow.state)) {
+      const armed = radarRow.state === 'armed';
+      const color = armed ? '#30D158' : '#FF9F0A';
+      const label = armed ? 'ARMED' : 'BLOCKED';
+      if (radarRow.band) {
+        radarRow.band.forEach((v, i) => lines.push({ price: v, color, lineStyle: 2,
+          title: `RADAR ${label} · ${radarRow.strategy_name} band ${i ? 'top' : 'bottom'} ${fmt(v)}` }));
+      } else {
+        lines.push({ price: radarRow.level, color, lineStyle: 2,
+          title: `RADAR ${label} · ${radarRow.strategy_name} needs close ${radarRow.direction === 'SHORT' ? '≤' : '≥'} ${fmt(radarRow.level)}` });
+      }
+    }
+    if (radarRow.mode === 'exit') {
+      const n = radarRow.nearest_exit;
+      if (n) lines.push({ price: n.level, color: '#FF453A', lineStyle: 2, title: `RADAR EXIT · ${n.label} ${fmt(n.level)}` });
+      const t = radarRow.target;
+      if (t) lines.push({ price: t.level, color: '#30D158', lineStyle: 1, title: `RADAR TARGET ${fmt(t.level)}` });
+    }
+    lines.forEach((cfg) => {
+      try {
+        radarLinesRef.current.push(series.createPriceLine({ ...cfg, lineWidth: 1, axisLabelVisible: true }));
+      } catch (e) {}
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [radarRow?.strategy_id, radarRow?.mode, radarRow?.state, radarRow?.level, radarRow?.band?.join(','),
+    radarRow?.nearest_exit?.level, radarRow?.target?.level, loading, symbol, timeframe]);
 
   // Clean and remove price lines
   const clearPriceLines = () => {
@@ -755,12 +827,11 @@ export default function TradingChart({
 
     // 1. Candlestick Series
     const candleSeries = chart.addSeries(CandlestickSeries, {
-      upColor: isDark ? '#30D158' : '#28A745',
-      downColor: isDark ? '#FF453A' : '#E53935',
-      borderUpColor: isDark ? '#30D158' : '#28A745',
-      borderDownColor: isDark ? '#FF453A' : '#E53935',
-      wickUpColor: isDark ? '#30D158' : '#28A745',
-      wickDownColor: isDark ? '#FF453A' : '#E53935',
+      // Monochrome candles: up = white body, down = black body, black wicks.
+      // On the near-black dark theme the outlines and wicks switch to a light
+      // grey so black candles stay readable.
+      ...CANDLE_COLORS[isDark ? 'dark' : 'light'],
+      priceLineColor: PRICE_LINE_COLOR[isDark ? 'dark' : 'light'],
     });
     candleSeriesRef.current = candleSeries;
 
@@ -856,9 +927,7 @@ export default function TradingChart({
         formattedVolumes.push({
           time: c.time,
           value: c.volume,
-          color: c.close >= c.open
-            ? (isDark ? 'rgba(48, 209, 88, 0.25)' : 'rgba(40, 167, 69, 0.3)')
-            : (isDark ? 'rgba(255, 69, 58, 0.25)' : 'rgba(229, 57, 53, 0.3)'),
+          color: volumeColor(c, isDark),
         });
 
         if (c.ma8) ma8Data.push({ time: c.time, value: c.ma8 });
@@ -1001,6 +1070,8 @@ export default function TradingChart({
     };
   }, [theme]);
 
+  const loadedCountRef = useRef(0);
+
   // Update series data without recreating the chart. Recreating the chart on
   // every live KLINE event resets Lightweight Charts to the default range,
   // which makes a user zooming out snap back into a zoomed-in view.
@@ -1020,12 +1091,16 @@ export default function TradingChart({
     const formattedVolumes = candles.map((c) => ({
       time: c.time,
       value: c.volume,
-      color: c.close >= c.open
-        ? (isDark ? 'rgba(48, 209, 88, 0.25)' : 'rgba(40, 167, 69, 0.3)')
-        : (isDark ? 'rgba(255, 69, 58, 0.25)' : 'rgba(229, 57, 53, 0.3)'),
+      color: volumeColor(c, isDark),
     }));
 
     const previousRange = chart.timeScale().getVisibleLogicalRange();
+    // A logical range only means the same bars if the dataset was merely
+    // extended. When it was replaced (a few live bars, then the full history),
+    // restoring it would show the oldest candles, so jump to the latest instead.
+    const prevCount = loadedCountRef.current;
+    const datasetReplaced = prevCount < 20 || Math.abs(candles.length - prevCount) > 5;
+    loadedCountRef.current = candles.length;
     candleSeries.setData(formattedCandles);
     volumeSeries.setData(formattedVolumes);
 
@@ -1041,7 +1116,7 @@ export default function TradingChart({
     });
     updateRsiSeries(candles);
 
-    if (shouldResetViewportRef.current || !previousRange) {
+    if (shouldResetViewportRef.current || !previousRange || datasetReplaced) {
       anchorToLatest(chart);
       shouldResetViewportRef.current = false;
     } else {
@@ -1271,7 +1346,7 @@ export default function TradingChart({
         </div>
 
         {/* Right: Signal Visibility & Label Controls + Indicators */}
-        <div className="flex flex-nowrap sm:flex-wrap items-center gap-2 text-xs max-w-full overflow-x-auto no-scrollbar pb-1">
+        <div className="flex flex-nowrap sm:flex-wrap items-center gap-2 text-xs max-w-full overflow-x-auto no-scrollbar pb-1 whitespace-nowrap [&>*]:shrink-0">
           
           {/* Signal Label Style Switcher */}
           {activeStrategy && showMarkers && (
@@ -1350,29 +1425,32 @@ export default function TradingChart({
           <div className="flex items-center gap-1 pl-1 border-l border-black/10 dark:border-white/10">
             <button
               onClick={() => toggleMA('ma25')}
-              className={`px-2 py-0.5 rounded-lg border text-[11px] font-medium transition-all cursor-pointer ${
+              aria-pressed={Boolean(visibleMAs.ma25)}
+              className={`shrink-0 whitespace-nowrap min-h-[32px] sm:min-h-0 px-2.5 sm:px-2 py-0.5 rounded-lg border text-[11px] font-medium transition-all cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-apple-blue/60 ${
                 visibleMAs.ma25
                   ? 'bg-apple-blue/15 text-apple-blue dark:text-[#0A84FF] border-apple-blue/40 font-semibold shadow-sm'
                   : 'bg-black/[0.03] dark:bg-white/[0.03] border-black/[0.06] dark:border-white/[0.06] text-apple-dim hover:text-apple-muted'
               }`}
-              title="Fast Moving Average 25 (Blue - Active by default)"
+              title="Fast Moving Average 25 (Blue)"
             >
               MA25
             </button>
             <button
               onClick={() => toggleMA('ma50')}
-              className={`px-2 py-0.5 rounded-lg border text-[11px] font-medium transition-all cursor-pointer ${
+              aria-pressed={Boolean(visibleMAs.ma50)}
+              className={`shrink-0 whitespace-nowrap min-h-[32px] sm:min-h-0 px-2.5 sm:px-2 py-0.5 rounded-lg border text-[11px] font-medium transition-all cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-apple-blue/60 ${
                 visibleMAs.ma50
                   ? 'bg-amber-400/15 text-amber-600 dark:text-[#FFD60A] border-amber-400/40 font-semibold shadow-sm'
                   : 'bg-black/[0.03] dark:bg-white/[0.03] border-black/[0.06] dark:border-white/[0.06] text-apple-dim hover:text-apple-muted'
               }`}
-              title="Trend Moving Average 50 (Yellow - Active by default)"
+              title="Trend Moving Average 50 (Yellow)"
             >
               MA50
             </button>
             <button
               onClick={() => toggleMA('ma55')}
-              className={`px-2 py-0.5 rounded-lg border text-[11px] font-medium transition-all cursor-pointer ${
+              aria-pressed={Boolean(visibleMAs.ma55)}
+              className={`shrink-0 whitespace-nowrap min-h-[32px] sm:min-h-0 px-2.5 sm:px-2 py-0.5 rounded-lg border text-[11px] font-medium transition-all cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-apple-blue/60 ${
                 visibleMAs.ma55
                   ? 'bg-apple-purple/15 text-apple-purple border-apple-purple/30 font-semibold'
                   : 'bg-black/[0.03] dark:bg-white/[0.03] border-black/[0.06] dark:border-white/[0.06] text-apple-dim hover:text-apple-muted'
@@ -1383,7 +1461,8 @@ export default function TradingChart({
             </button>
             <button
               onClick={() => toggleMA('ma111')}
-              className={`px-2 py-0.5 rounded-lg border text-[11px] font-medium transition-all cursor-pointer ${
+              aria-pressed={Boolean(visibleMAs.ma111)}
+              className={`shrink-0 whitespace-nowrap min-h-[32px] sm:min-h-0 px-2.5 sm:px-2 py-0.5 rounded-lg border text-[11px] font-medium transition-all cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-apple-blue/60 ${
                 visibleMAs.ma111
                   ? 'bg-apple-orange/15 text-apple-orange border-apple-orange/30 font-semibold'
                   : 'bg-black/[0.03] dark:bg-white/[0.03] border-black/[0.06] dark:border-white/[0.06] text-apple-dim hover:text-apple-muted'

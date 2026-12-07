@@ -41,6 +41,18 @@ STRATEGY_BRANDING: dict[str, dict[str, str]] = {
         "subtitle": "30M Adaptive Alpha",
         "philosophy": "Find clarity inside market noise.",
     },
+    "pippo-30m-alpha-v2": {
+        "name": "Aurelis V2",
+        "short_name": "Aurelis V2",
+        "subtitle": "30M Adaptive Alpha · Momentum Gate",
+        "philosophy": "Skip the falling knife, protect the breakout sooner.",
+    },
+    "pippo-30m-alpha-short": {
+        "name": "Aurelis Short",
+        "short_name": "Aurelis Short",
+        "subtitle": "30M Early-Bear Breakdown · BTC",
+        "philosophy": "Short only while the bear market is young.",
+    },
     "pippo-30m-scalp": {
         "name": "Tessara",
         "short_name": "Tessara",
@@ -58,6 +70,12 @@ STRATEGY_BRANDING: dict[str, dict[str, str]] = {
         "short_name": "Orvane",
         "subtitle": "4H Structural Trend",
         "philosophy": "Let the larger orbit shape the trade.",
+    },
+    "pippo-4h-original-vt": {
+        "name": "Orvane VT",
+        "short_name": "Orvane VT",
+        "subtitle": "4H Volatility-Targeted Trend",
+        "philosophy": "Same orbit, smaller sails when the storm rises.",
     },
     "pure-macro-weekly-ma55": {
         "name": "Mavora",

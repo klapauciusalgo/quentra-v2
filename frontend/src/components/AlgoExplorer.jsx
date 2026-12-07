@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { formatPrice, formatPercent, playRetroSound } from '../utils/formatters';
 import { 
   SlidersHorizontal, 
@@ -16,12 +16,16 @@ import {
   Search, 
   ChevronRight 
 } from 'lucide-react';
+import BuyHoldEdge from './BuyHoldEdge';
+import { ExperimentalChip } from './ExperimentalBadge';
+import { buyHoldEdge, formatReturn } from '../utils/buyHoldEdge';
 
 export default function AlgoExplorer({ 
   strategies = [], 
   selectedStrategyId, 
   onSelectStrategy, 
-  onOpenDetail 
+  onOpenDetail,
+  selectedAsset = 'BTCUSDT',
 }) {
   const [directionFilter, setDirectionFilter] = useState('ALL'); // ALL, LONG, SHORT
   const [timeframeFilter, setTimeframeFilter] = useState('ALL'); // ALL, 30m, 1h, 4h, 1w
@@ -29,6 +33,23 @@ export default function AlgoExplorer({
   const [sortBy, setSortBy] = useState('return'); // return, winrate, pf, dd, trades
   const [searchQuery, setSearchQuery] = useState('');
   const [viewMode, setViewMode] = useState('cards'); // cards or table
+  const assetLabel = selectedAsset === 'ETHUSDT' ? 'ETH' : 'BTC';
+
+  // Buy-and-hold of the selected asset over the ledgers' window (Jan 2020 → latest close).
+  const [market, setMarket] = useState({ state: 'loading', data: null, symbol: selectedAsset });
+  useEffect(() => {
+    let cancelled = false;
+    setMarket({ state: 'loading', data: null, symbol: selectedAsset });
+    fetch(`/api/market/yearly?symbol=${selectedAsset}`)
+      .then((r) => (r.ok ? r.json() : Promise.reject(new Error(String(r.status)))))
+      .then((d) => {
+        if (!cancelled) setMarket({ state: d?.since_start ? 'ready' : 'error', data: d?.since_start || null, symbol: selectedAsset });
+      })
+      .catch(() => { if (!cancelled) setMarket({ state: 'error', data: null, symbol: selectedAsset }); });
+    return () => { cancelled = true; };
+  }, [selectedAsset]);
+  const bhReturn = market.state === 'ready' ? market.data.return_pct : null;
+  const edgeOf = (s) => buyHoldEdge(Number(s.metrics?.total_return_pct), bhReturn);
 
   // Filter & Sort Strategies
   const filteredStrategies = useMemo(() => {
@@ -60,6 +81,7 @@ export default function AlgoExplorer({
         return 0;
       });
   }, [strategies, directionFilter, timeframeFilter, archetypeFilter, sortBy, searchQuery]);
+  const beatCount = bhReturn === null ? null : strategies.filter((s) => edgeOf(s)?.beats).length;
 
   return (
     <div className="apple-glass rounded-3xl p-5 md:p-7 space-y-6">
@@ -79,6 +101,13 @@ export default function AlgoExplorer({
           <p className="text-xs md:text-sm text-apple-muted mt-1 max-w-2xl">
             Explore quantitative trading systems calibrated with empirical backtest performance and disciplined risk limits.
           </p>
+          {beatCount !== null && (
+            <p className="text-[11px] text-apple-dim mt-1.5">
+              <span className="font-semibold text-apple-text">{beatCount} of {strategies.length}</span> algos beat simply holding {assetLabel}
+              {' '}since {market.data.start_date?.slice(0, 4) || '2020'}
+              <span className="font-mono tabular-nums"> ({assetLabel} {formatReturn(bhReturn)}, as of {market.data.as_of})</span>
+            </p>
+          )}
         </div>
 
         {/* View Mode Segmented Control */}
@@ -244,7 +273,7 @@ export default function AlgoExplorer({
               >
                 {/* Card Top: Badges & Title */}
                 <div>
-                  <div className="flex items-start justify-between gap-2 mb-3">
+                  <div className="flex flex-wrap items-start justify-between gap-x-2 gap-y-2 mb-3">
                     <div className="flex items-center gap-2">
                       <span
                         className={`text-xs font-semibold px-2.5 py-0.5 rounded-full border flex items-center gap-1 ${
@@ -259,6 +288,7 @@ export default function AlgoExplorer({
                       <span className="text-xs px-2 py-0.5 rounded-lg bg-black/[0.04] dark:bg-white/[0.05] border border-black/[0.08] dark:border-white/[0.08] text-apple-muted uppercase font-medium">
                         {algo.timeframe}
                       </span>
+                      {algo.experimental && <ExperimentalChip />}
                     </div>
 
                     {algo.badge && (
@@ -280,8 +310,8 @@ export default function AlgoExplorer({
                   <div className="grid grid-cols-2 gap-2.5 bg-black/[0.02] dark:bg-white/[0.02] border border-black/[0.06] dark:border-white/[0.06] rounded-xl p-3 mb-3">
                     <div>
                       <div className="text-[10px] text-apple-dim uppercase tracking-wider">Total Return</div>
-                      <div className="font-semibold text-sm text-apple-green font-mono tabular-nums mt-0.5">
-                        +{Number(m.total_return_pct || 0).toLocaleString()}%
+                      <div className={`font-semibold text-sm font-mono tabular-nums mt-0.5 ${Number(m.total_return_pct || 0) < 0 ? 'text-apple-red' : 'text-apple-green'}`}>
+                        {formatReturn(Number(m.total_return_pct || 0))}
                       </div>
                     </div>
 
@@ -309,6 +339,13 @@ export default function AlgoExplorer({
                       </div>
                     </div>
                   </div>
+
+                  <BuyHoldEdge
+                    algoReturnPct={m.total_return_pct}
+                    market={market.data}
+                    state={market.state}
+                    assetLabel={assetLabel}
+                  />
 
                   {/* Recommended Thesis */}
                   <p className="text-xs text-apple-muted leading-relaxed mb-4 line-clamp-2">
@@ -371,6 +408,7 @@ export default function AlgoExplorer({
                 <th className="p-3.5 text-center">Type</th>
                 <th className="p-3.5 text-center">Timeframe</th>
                 <th className="p-3.5 text-right">Total Return</th>
+                <th className="p-3.5 text-right whitespace-nowrap" title={`Total return minus ${assetLabel} buy & hold over the same period`}>vs {assetLabel} B&amp;H</th>
                 <th className="p-3.5 text-right">Win Rate</th>
                 <th className="p-3.5 text-right">Profit Factor</th>
                 <th className="p-3.5 text-right">Max Drawdown</th>
@@ -392,7 +430,10 @@ export default function AlgoExplorer({
                     }`}
                   >
                     <td className="p-3.5">
-                      <div className="font-semibold text-apple-text">{algo.name}</div>
+                      <div className="font-semibold text-apple-text flex items-center gap-1.5">
+                        <span>{algo.name}</span>
+                        {algo.experimental && <ExperimentalChip size="xs" />}
+                      </div>
                       <div className="text-[11px] text-apple-muted">{algo.archetype}</div>
                     </td>
                     <td className="p-3.5 text-center">
@@ -409,8 +450,21 @@ export default function AlgoExplorer({
                     <td className="p-3.5 text-center uppercase font-medium text-apple-text">
                       {algo.timeframe}
                     </td>
-                    <td className="p-3.5 text-right font-semibold font-mono tabular-nums text-apple-green">
-                      +{Number(m.total_return_pct || 0).toLocaleString()}%
+                    <td className={`p-3.5 text-right font-semibold font-mono tabular-nums ${Number(m.total_return_pct || 0) < 0 ? 'text-apple-red' : 'text-apple-green'}`}>
+                      {formatReturn(Number(m.total_return_pct || 0))}
+                    </td>
+                    <td className="p-3.5 text-right font-mono tabular-nums whitespace-nowrap">
+                      {(() => {
+                        const e = edgeOf(algo);
+                        if (!e) return <span className="text-apple-dim">—</span>;
+                        return (
+                          <span style={{ color: `var(${e.beats ? '--apple-green' : '--apple-orange'})` }}
+                            title={`${e.multiple ? e.multiple.toFixed(2) : '—'}× the ending capital of holding ${assetLabel}`}>
+                            {formatReturn(e.diffPct)}
+                            <span className="ml-1.5 text-[10px] text-apple-dim">{e.multiple ? `${e.multiple.toFixed(2)}×` : ''}</span>
+                          </span>
+                        );
+                      })()}
                     </td>
                     <td className="p-3.5 text-right text-apple-text font-mono tabular-nums">
                       {m.win_rate_pct || 0}%

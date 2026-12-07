@@ -72,9 +72,21 @@ class PixelFloorEngine:
             ticket["current_price"] = current_btc_price
             telemetry = None
 
+        # ETH regime from the live engine's weekly buffer (was a hard-coded 2648.68).
         eth_ma55_level = 2648.68
-        eth_diff_pct = ((current_eth_price - eth_ma55_level) / eth_ma55_level) * 100.0
-        eth_regime_status = "BULLISH_RECOVERY" if current_eth_price >= eth_ma55_level else "MACRO_DISCOUNT"
+        eth_weekly_bullish = None
+        try:
+            from live_signal_engine import live_signal_engine
+            eth_macro = live_signal_engine.get_macro_state("ETHUSDT")
+            if float(eth_macro.get("weekly_ma55") or 0) > 0:
+                eth_ma55_level = float(eth_macro["weekly_ma55"])
+                eth_weekly_bullish = eth_macro.get("is_weekly_bullish")
+        except Exception:
+            pass
+        eth_diff_pct = ((current_eth_price - eth_ma55_level) / eth_ma55_level) * 100.0 if current_eth_price else 0.0
+        if eth_weekly_bullish is None:
+            eth_weekly_bullish = current_eth_price >= eth_ma55_level
+        eth_regime_status = "BULLISH_RECOVERY" if eth_weekly_bullish else "MACRO_DISCOUNT"
 
         quant_speech = (
             f"BTC: ${current_btc_price:,.2f} | Nearest Entry: ${ticket.get('entry_price', 0):,.2f} ({ticket.get('trigger_distance_pct', 0):+.1f}%)"
@@ -223,18 +235,11 @@ class PixelFloorEngine:
         sym = symbol.upper()
         fmt_sym = "ETH/USDT" if sym == "ETHUSDT" else "BTC/USDT"
         
-        try:
-            from live_signal_engine import live_signal_engine
-            model = live_signal_engine.get_model(strategy_id, symbol=sym)
-            if model:
-                ticket = live_signal_engine._open_position(model, current_price)
-                ticket["execution_mode"] = "DIAGNOSTIC_TRIGGER"
-                self.signal_ticket = ticket
-                return ticket
-        except Exception:
-            pass
-
+        # Demo ticket for the pixel floor only. This used to call the live
+        # engine's _open_position, which opened a real position at wall-clock
+        # time and wrote it into the verified trade ledger.
         self.signal_ticket = {
+            "simulated": True,
             "symbol": fmt_sym,
             "asset": sym,
             "direction": direction,

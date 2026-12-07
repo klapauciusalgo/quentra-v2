@@ -23,6 +23,9 @@ BINANCE_WS_KLINE_30M_URL = "wss://stream.binance.com:9443/ws/btcusdt@kline_30m"
 class BinanceManager:
     def __init__(self):
         self.connected_clients: Set[WebSocket] = set()
+        # Server-side subscribers (e.g. order execution) get every raw event,
+        # before redaction and whether or not a browser is connected.
+        self.listeners: list = []
         self.is_connected = False
         self.kline_connected = False
         self.last_tick_time = 0
@@ -97,6 +100,11 @@ class BinanceManager:
         self.connected_clients.discard(websocket)
 
     async def broadcast(self, message: dict):
+        for listener in self.listeners:
+            try:
+                await listener(message)
+            except Exception as exc:
+                logger.error(f"Broadcast listener failed: {exc}")
         if not self.connected_clients:
             return
         public_message = redact_broadcast_message(message)

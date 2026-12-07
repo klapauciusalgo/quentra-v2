@@ -154,6 +154,18 @@ def _refresh_metric_badge(strat, metrics, yearly_stats):
         badge = re.sub(r"\d[\d,]*(?:\.\d+)?%\s+WR", f"{win_rate} WR", badge, count=1)
     elif strat_id == "pippo-30m-short-v2-b":
         badge = re.sub(r"\d[\d,]*\s+Trades", f"{metrics['total_trades']} Trades", badge, count=1)
+    elif strat_id == "pippo-30m-short-v2-c":
+        stop_hits = sum(
+            1 for trade in strat.get("trades", [])
+            if trade.get("status") == "CLOSED"
+            and "stop" in str(trade.get("exit_reason") or trade.get("reason") or "").lower()
+        )
+        badge = re.sub(
+            r"\d[\d,]*\s+SL Hits in\s+\d[\d,]*\s+Trades",
+            f"{stop_hits} SL Hits in {metrics['total_trades']} Trades",
+            badge,
+            count=1,
+        )
 
     strat["badge"] = badge
 
@@ -192,15 +204,10 @@ def process_strategies(
             if "logic_summary" in strat:
                 strat["logic_summary"] = strat["logic_summary"].replace("+2,067.6%", "+1,751.1%").replace("+2,067%", "+1,751%")
 
-        if apply_btc_metadata:
-            if strat_id == "pippo-30m-grd":
-                strat["badge"] = "+1,649.6% Return (CAGR 53.2%)"
-
-            if strat_id == "pippo-1h-enhanced":
-                strat["badge"] = "Top Performer (+2,392%)"
-
-            if strat_id == "pippo-4h-original":
-                strat["badge"] = "Original Classic (+1,240%)"
+        # apply_btc_metadata used to force fixed BTC badge templates here
+        # (e.g. "Top Performer (+2,392%)"), overwriting curated badges on
+        # every close. Badges now keep their wording and only their numbers
+        # are refreshed by _refresh_metric_badge below.
 
         # Separate closed vs open trades
         closed_trades = [

@@ -1,107 +1,223 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
-import { formatPrice, formatPercent, playRetroSound } from '../utils/formatters';
-import { sortNotificationsNewestFirst } from '../utils/notificationUtils';
-import { 
-  Bell, 
-  CheckCircle2, 
-  TrendingUp, 
-  TrendingDown, 
-  ShieldAlert, 
-  Target, 
-  Crosshair, 
-  X, 
-  Clock, 
-  Zap,
-  Activity,
-  Trash2
-} from 'lucide-react';
+import React, { useState, useEffect, useRef } from 'react';
+import { formatPrice, playRetroSound } from '../utils/formatters';
+import { formatEventTime } from '../utils/notificationUtils';
+import { radarNotification, needsText, distanceText } from '../utils/radar';
+import { Bell, CheckCircle2, Crosshair, X, Activity, CheckCheck, ShieldCheck } from 'lucide-react';
+
+const ASSET_LABEL = { BTCUSDT: 'BTC', ETHUSDT: 'ETH' };
+
+const EXIT_REASON_LABEL = {
+  Structure_Exit: 'Structure exit',
+  Force_Close_MA: 'MA force close',
+  Stop_Loss: 'Stop loss',
+  Fast_Breakeven: 'Breakeven stop',
+  Take_Profit: 'Take profit',
+  Weekly_MA55_Regime_Flip: 'MA55 regime flip',
+  Manual_Exit: 'Manual exit',
+};
+
+function signed(value, digits = 2) {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return '';
+  return `${number > 0 ? '+' : ''}${number.toFixed(digits)}%`;
+}
+
+function floatingPnl(algo, markPrice) {
+  const entry = Number(algo.entry_price);
+  const mark = Number(markPrice);
+  if (!(entry > 0) || !(mark > 0)) return Number(algo.floating_pnl_pct) || 0;
+  return algo.direction === 'SHORT' ? ((entry - mark) / entry) * 100 : ((mark - entry) / entry) * 100;
+}
+
+function EventRow({ event }) {
+  const asset = ASSET_LABEL[event.asset] || event.asset;
+  let dot = 'bg-apple-cyan';
+  let title = event.type;
+  let detail = '';
+
+  if (event.type === 'ALGO_ACTIVATED') {
+    dot = event.action === 'SELL' ? 'bg-apple-red' : 'bg-apple-green';
+    title = `${event.strategy_name} ACTIVE · ${event.action}`;
+    detail = `Entry @ ${formatPrice(event.price)}`;
+  } else if (event.type === 'ALGO_DEACTIVATED') {
+    dot = 'bg-apple-orange';
+    title = `${event.strategy_name} INACTIVE · CLOSED`;
+    const reason = EXIT_REASON_LABEL[event.reason] || event.reason || 'Exit';
+    detail = `Exit @ ${formatPrice(event.price)} · ${reason}`;
+  } else if (event.type === 'BREAKEVEN_LOCKED') {
+    title = `${event.strategy_name} · BREAKEVEN LOCKED`;
+    detail = event.new_stop_loss ? `Stop moved to ${formatPrice(event.new_stop_loss)}` : '';
+  } else if (event.type === 'RADAR_EVENT') {
+    const note = radarNotification(event);
+    dot = event.event === 'EXIT_NEAR' ? 'bg-apple-red' : event.event === 'ARMED' ? 'bg-apple-blue' : 'bg-apple-dim';
+    title = note.title;
+    detail = note.detail.split(' · ').slice(1).join(' · ');
+  } else if (event.type === 'PARTIAL_TAKE_PROFIT') {
+    title = `${event.strategy_name} · PARTIAL TAKE PROFIT`;
+    detail = `${event.partial_pct ?? ''}% @ ${formatPrice(event.price)}`;
+  }
+
+  const pnl = event.type === 'ALGO_DEACTIVATED' ? signed(event.pnl_pct) : '';
+  return (
+    <div className="p-2 rounded-lg bg-black/[0.02] dark:bg-white/[0.03] border border-black/[0.04] dark:border-white/[0.06]">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${dot}`} />
+          <span className="font-semibold text-apple-text truncate text-[11px]">{title}</span>
+        </div>
+        {pnl && (
+          <span className={`font-mono text-[10px] font-semibold tabular-nums ${Number(event.pnl_pct) > 0 ? 'text-apple-green' : 'text-apple-red'}`}>
+            {pnl}
+          </span>
+        )}
+      </div>
+      <div className="flex items-center justify-between gap-2 mt-0.5 text-[10px] text-apple-muted">
+        <span className="truncate">{asset} · {event.timeframe || ''} · {detail}</span>
+        <span className="font-mono tabular-nums whitespace-nowrap text-apple-dim">{formatEventTime(event.event_time)}</span>
+      </div>
+    </div>
+  );
+}
+
+function ActiveAlgoCard({ algo, markPrice, onFocus }) {
+  const isBuy = algo.action === 'BUY';
+  const pnl = floatingPnl(algo, markPrice);
+  const asset = ASSET_LABEL[algo.asset] || algo.asset;
+  return (
+    <div className={`rounded-xl border p-3 ${isBuy ? 'bg-apple-green/[0.04] border-apple-green/30 dark:bg-apple-green/[0.06]' : 'bg-apple-red/[0.04] border-apple-red/30 dark:bg-apple-red/[0.06]'}`}>
+      <div className="flex items-center justify-between mb-1.5">
+        <div className="flex items-center gap-1.5 min-w-0">
+          <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${isBuy ? 'bg-apple-green/15 text-apple-green border-apple-green/30' : 'bg-apple-red/15 text-apple-red border-apple-red/30'}`}>
+            {isBuy ? '▲ BUY' : '▼ SELL'}
+          </span>
+          <span className="font-semibold text-apple-text text-xs truncate">{algo.strategy_name}</span>
+          <span className="text-[10px] text-apple-muted px-1.5 py-0.5 rounded bg-black/[0.04] dark:bg-white/[0.06]">
+            {asset} · {algo.timeframe}
+          </span>
+          {Number(algo.position_size) < 1 ? (
+            <span className="text-[10px] text-apple-blue px-1.5 py-0.5 rounded bg-apple-blue/10" title="Volatility-targeted position size">
+              Size {Number(algo.position_size).toFixed(2)}×
+            </span>
+          ) : null}
+        </div>
+        <span className={`font-mono text-xs font-bold tabular-nums ${pnl >= 0 ? 'text-apple-green' : 'text-apple-red'}`}>
+          {signed(pnl)}
+        </span>
+      </div>
+
+      <div className="grid grid-cols-2 gap-x-2 gap-y-1 bg-black/[0.03] dark:bg-white/[0.04] rounded-lg p-2 text-[11px] mb-2">
+        <div>
+          <span className="text-apple-dim text-[10px] block">Entry</span>
+          <span className="font-mono text-apple-text tabular-nums">{formatPrice(algo.entry_price)}</span>
+        </div>
+        <div>
+          <span className="text-apple-dim text-[10px] block">Mark ({asset})</span>
+          <span className="font-mono text-apple-text tabular-nums">{formatPrice(markPrice)}</span>
+        </div>
+        {algo.stop_loss ? (
+          <div>
+            <span className="text-apple-dim text-[10px] block">{algo.be_active ? 'Stop (breakeven)' : 'Stop loss'}</span>
+            <span className="font-mono text-apple-red tabular-nums">{formatPrice(algo.stop_loss)}</span>
+          </div>
+        ) : null}
+        {algo.take_profit ? (
+          <div>
+            <span className="text-apple-dim text-[10px] block">Take profit</span>
+            <span className="font-mono text-apple-green tabular-nums">{formatPrice(algo.take_profit)}</span>
+          </div>
+        ) : null}
+        {!algo.stop_loss && !algo.take_profit ? (
+          <div className="col-span-2 text-[10px] text-apple-muted">Exit on regime flip (no fixed stop / target)</div>
+        ) : null}
+      </div>
+
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-[10px] text-apple-muted">
+          Active since {formatEventTime(algo.activated_at)}
+        </span>
+        <button
+          onClick={onFocus}
+          className="py-1 px-2.5 bg-apple-blue hover:bg-blue-600 active:scale-[0.98] text-white text-[11px] font-semibold rounded-lg flex items-center gap-1 transition-all cursor-pointer shadow-sm"
+        >
+          <Crosshair className="w-3 h-3" />
+          <span>Chart</span>
+        </button>
+      </div>
+    </div>
+  );
+}
 
 export default function NotificationBell({
-  activeSignals = [],
-  notifications = [],
-  currentBtcPrice = 77300,
-  onSelectStrategy,
-  onSimulateSignal,
-  onCloseSignal,
-  onClearNotifications,
-  selectedAsset = 'BTCUSDT'
+  activeAlgos = [],
+  standbyAlgos = [],
+  events = [],
+  unreadCount = 0,
+  feedState = 'loading',
+  lastUpdated = null,
+  tickersMap = {},
+  nearEntries = [],
+  onFocusAlgo,
+  onOpen,
+  onClear,
 }) {
   const [isOpen, setIsOpen] = useState(false);
   const menuRef = useRef(null);
 
-  // Close dropdown on click outside
   useEffect(() => {
     function handleClickOutside(event) {
-      if (menuRef.current && !menuRef.current.contains(event.target)) {
-        setIsOpen(false);
-      }
+      if (menuRef.current && !menuRef.current.contains(event.target)) setIsOpen(false);
+    }
+    function handleKeyDown(event) {
+      if (event.key === 'Escape') setIsOpen(false);
     }
     if (isOpen) {
       document.addEventListener('mousedown', handleClickOutside);
+      window.addEventListener('keydown', handleKeyDown);
     }
     return () => {
       document.removeEventListener('mousedown', handleClickOutside);
+      window.removeEventListener('keydown', handleKeyDown);
     };
   }, [isOpen]);
 
-  // Keyboard accessibility: ESC closes menu
-  useEffect(() => {
-    function handleKeyDown(e) {
-      if (e.key === 'Escape' && isOpen) {
-        setIsOpen(false);
-      }
-    }
-    window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [isOpen]);
-
-  const activeCount = activeSignals.length;
-  const hasActiveSignals = activeCount > 0;
-  const sortedNotifications = useMemo(
-    () => sortNotificationsNewestFirst(notifications),
-    [notifications]
-  );
+  const activeCount = activeAlgos.length;
+  const markFor = (asset) => tickersMap?.[asset]?.price || null;
+  const btcPrice = markFor('BTCUSDT');
+  const ethPrice = markFor('ETHUSDT');
+  const updatedLabel = lastUpdated ? formatEventTime(new Date(lastUpdated).toISOString()) : '';
 
   return (
     <div className="relative" ref={menuRef}>
-      {/* Bell Trigger Button */}
       <button
         onClick={() => {
           playRetroSound('blip');
-          setIsOpen(!isOpen);
+          const next = !isOpen;
+          setIsOpen(next);
+          if (next && onOpen) onOpen();
         }}
         className={`w-8 h-8 rounded-full border flex items-center justify-center transition-all cursor-pointer min-w-[34px] min-h-[34px] relative active:scale-[0.96] ${
           isOpen
             ? 'bg-black/[0.08] dark:bg-white/[0.15] border-apple-blue text-apple-blue shadow-sm'
-            : hasActiveSignals
+            : activeCount > 0
             ? 'bg-apple-blue/10 border-apple-blue/40 text-apple-blue dark:text-apple-cyan hover:bg-apple-blue/20'
             : 'bg-black/[0.04] dark:bg-white/[0.05] hover:bg-black/[0.08] dark:hover:bg-white/[0.1] border-black/10 dark:border-white/10 text-apple-muted hover:text-apple-text'
         }`}
-        title={
-          hasActiveSignals
-            ? `${activeCount} Active Signal(s) Working (BUY/SELL)`
-            : 'Signal Notifications'
-        }
-        aria-label="Signal Notifications"
+        title={`${activeCount} active algo(s)${unreadCount ? ` · ${unreadCount} new event(s)` : ''}`}
+        aria-label="Algo signal notifications"
       >
-        <Bell className={`w-4 h-4 ${hasActiveSignals ? 'animate-bounce' : ''}`} />
-
-        {/* Pulsing Notification Badge when Active Signals Exist */}
-        {hasActiveSignals && (
-          <>
-            <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-apple-red animate-ping opacity-75 pointer-events-none" />
-            <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-apple-red text-white text-[9px] font-bold flex items-center justify-center shadow-md font-mono pointer-events-none">
-              {activeCount}
-            </span>
-          </>
+        <Bell className={`w-4 h-4 ${unreadCount > 0 ? 'animate-bounce' : ''}`} />
+        {unreadCount > 0 && (
+          <span className="absolute -top-1 -right-1 min-w-4 h-4 px-1 rounded-full bg-apple-red text-white text-[9px] font-bold flex items-center justify-center shadow-md font-mono pointer-events-none">
+            {unreadCount > 9 ? '9+' : unreadCount}
+          </span>
+        )}
+        {unreadCount === 0 && activeCount > 0 && (
+          <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-apple-green border-2 border-white dark:border-[#0E1017] pointer-events-none" />
         )}
       </button>
 
-      {/* Flyout Notification Dropdown */}
       {isOpen && (
-        <div className="notification-flyout absolute right-0 top-11 w-[min(20rem,calc(100vw-1rem))] sm:w-96 max-w-[calc(100vw-1rem)] rounded-2xl bg-white/95 dark:bg-[#0E1017]/95 backdrop-blur-2xl border border-black/10 dark:border-white/15 shadow-2xl p-4 z-50 text-xs text-apple-text animate-in fade-in zoom-in-95 duration-150">
-          
-          {/* Header */}
+        <div className="notification-flyout absolute right-0 top-11 w-[min(22rem,calc(100vw-1rem))] sm:w-[26rem] max-w-[calc(100vw-1rem)] rounded-2xl bg-white/95 dark:bg-[#0E1017]/95 backdrop-blur-2xl border border-black/10 dark:border-white/15 shadow-2xl p-4 z-50 text-xs text-apple-text animate-in fade-in zoom-in-95 duration-150">
           <div className="flex items-center justify-between border-b border-black/[0.08] dark:border-white/[0.08] pb-3 mb-3">
             <div className="flex items-center gap-2">
               <div className="w-6 h-6 rounded-lg bg-apple-blue/15 text-apple-blue dark:text-apple-cyan flex items-center justify-center">
@@ -109,35 +225,33 @@ export default function NotificationBell({
               </div>
               <div>
                 <div className="font-semibold text-xs tracking-tight flex items-center gap-1.5">
-                  <span>Signal Notifications</span>
-                  {hasActiveSignals && (
-                    <span className="w-2 h-2 rounded-full bg-apple-green animate-pulse" />
-                  )}
+                  <span>Algo Signals</span>
+                  <span className={`w-2 h-2 rounded-full ${feedState === 'ok' ? 'bg-apple-green animate-pulse' : 'bg-apple-orange'}`} />
                 </div>
                 <div className="text-[10px] text-apple-muted">
-                  {hasActiveSignals
-                    ? `${activeCount} active position working`
-                    : 'Autonomous Engine: Monitoring Market'}
+                  {feedState === 'locked'
+                    ? 'Pro access required for live algo activity'
+                    : `${activeCount} active · ${standbyAlgos.length} standby${updatedLabel ? ` · synced ${updatedLabel.split(', ')[1]}` : ''}`}
                 </div>
               </div>
             </div>
-
             <div className="flex items-center gap-1">
-              {notifications.length > 0 && onClearNotifications && (
+              {events.length > 0 && onClear && (
                 <button
                   onClick={() => {
                     playRetroSound('blip');
-                    onClearNotifications();
+                    onClear();
                   }}
-                  className="p-1 text-apple-muted hover:text-apple-red rounded-lg hover:bg-black/[0.04] dark:hover:bg-white/[0.06] transition-colors"
-                  title="Clear history"
+                  className="p-1 text-apple-muted hover:text-apple-text rounded-lg hover:bg-black/[0.04] dark:hover:bg-white/[0.06] transition-colors"
+                  title="Clear event history"
                 >
-                  <Trash2 className="w-3.5 h-3.5" />
+                  <CheckCheck className="w-3.5 h-3.5" />
                 </button>
               )}
               <button
                 onClick={() => setIsOpen(false)}
                 className="p-1 text-apple-muted hover:text-apple-text rounded-lg hover:bg-black/[0.04] dark:hover:bg-white/[0.06] transition-colors"
+                aria-label="Close"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
@@ -145,232 +259,115 @@ export default function NotificationBell({
           </div>
 
           <div className="max-h-[70vh] overflow-y-auto flex flex-col space-y-3 pr-0.5">
-            
-            {/* 1. ACTIVE LIVE SIGNALS SECTION (In-Position BUY / SELL) */}
-            <div className="order-2">
-              <div className="text-[10px] font-semibold text-apple-dim uppercase tracking-wider mb-2 flex items-center justify-between">
-                <span>Active Executions (Buy / Sell)</span>
-                {hasActiveSignals && (
-                  <span className="text-[10px] text-apple-green font-mono">
-                    ● Live Position
-                  </span>
-                )}
-              </div>
-
-              {hasActiveSignals ? (
-                <div className="space-y-2">
-                  {activeSignals.map((sig) => {
-                    const isBuy = sig.action === 'BUY' || sig.direction === 'LONG';
-                    const entryPrice = sig.entry_price || currentBtcPrice;
-                    const markPrice = currentBtcPrice || entryPrice;
-                    
-                    // Dynamic Live Floating PnL calculation
-                    const floatingPnl = isBuy
-                      ? ((markPrice - entryPrice) / entryPrice) * 100
-                      : ((entryPrice - markPrice) / entryPrice) * 100;
-                    
-                    const isPnlPositive = floatingPnl >= 0;
-
-                    return (
-                      <div
-                        key={sig.id || sig.strategy_id}
-                        className={`rounded-xl border p-3 transition-all ${
-                          isBuy
-                            ? 'bg-apple-green/[0.04] border-apple-green/30 dark:bg-apple-green/[0.06]'
-                            : 'bg-apple-red/[0.04] border-apple-red/30 dark:bg-apple-red/[0.06]'
-                        }`}
-                      >
-                        {/* Signal Status & Direction */}
-                        <div className="flex items-center justify-between mb-2">
-                          <div className="flex items-center gap-1.5">
-                            <span
-                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold border flex items-center gap-1 ${
-                                isBuy
-                                  ? 'bg-apple-green/15 text-apple-green border-apple-green/30'
-                                  : 'bg-apple-red/15 text-apple-red border-apple-red/30'
-                              }`}
-                            >
-                              <span className="w-1.5 h-1.5 rounded-full bg-current animate-ping" />
-                              {isBuy ? '▲ BUY ACTIVE' : '▼ SELL ACTIVE'}
-                            </span>
-                            <span className="text-[10px] text-apple-muted font-medium px-1.5 py-0.5 rounded bg-black/[0.04] dark:bg-white/[0.06]">
-                              {sig.timeframe || '1h'}
-                            </span>
-                          </div>
-
-                          <div
-                            className={`font-mono text-xs font-bold tabular-nums ${
-                              isPnlPositive ? 'text-apple-green' : 'text-apple-red'
-                            }`}
-                          >
-                            {isPnlPositive ? '+' : ''}
-                            {floatingPnl.toFixed(2)}%
-                          </div>
-                        </div>
-
-                        {/* Strategy Info */}
-                        <div className="font-semibold text-apple-text text-xs tracking-tight mb-2">
-                          {sig.strategy_name || 'Autonomous Strategy'}
-                        </div>
-
-                        {/* Price Execution Metrics */}
-                        <div className="grid grid-cols-2 gap-2 bg-black/[0.03] dark:bg-white/[0.04] rounded-lg p-2 text-[11px] mb-2.5">
-                          <div>
-                            <span className="text-apple-dim text-[10px] block">Entry Price:</span>
-                            <span className="font-mono font-medium text-apple-text tabular-nums">
-                              {formatPrice(entryPrice)}
-                            </span>
-                          </div>
-                          <div>
-                            <span className="text-apple-dim text-[10px] block">Current Mark:</span>
-                            <span className="font-mono font-medium text-apple-text tabular-nums">
-                              {formatPrice(markPrice)}
-                            </span>
-                          </div>
-                          {sig.stop_loss && (
-                            <div>
-                              <span className="text-apple-dim text-[10px] block">Stop Loss:</span>
-                              <span className="font-mono text-apple-red tabular-nums">
-                                {formatPrice(sig.stop_loss)}
-                              </span>
-                            </div>
-                          )}
-                          {sig.take_profit && (
-                            <div>
-                              <span className="text-apple-dim text-[10px] block">Take Profit:</span>
-                              <span className="font-mono text-apple-green tabular-nums">
-                                {formatPrice(sig.take_profit)}
-                              </span>
-                            </div>
-                          )}
-                        </div>
-
-                        {/* Action Buttons */}
-                        <div className="flex items-center gap-2">
-                          <button
-                            onClick={() => {
-                              playRetroSound('select');
-                              if (onSelectStrategy && sig.strategy_id) {
-                                onSelectStrategy(sig.strategy_id);
-                              }
-                              setIsOpen(false);
-                            }}
-                            className="flex-1 py-1.5 px-2.5 bg-apple-blue hover:bg-blue-600 active:scale-[0.98] text-white text-[11px] font-semibold rounded-lg flex items-center justify-center gap-1 transition-all cursor-pointer shadow-sm"
-                          >
-                            <Crosshair className="w-3 h-3" />
-                            <span>Focus on Chart</span>
-                          </button>
-                          {onCloseSignal && (
-                            <button
-                              onClick={() => {
-                                playRetroSound('alert');
-                                onCloseSignal(sig.strategy_id);
-                              }}
-                              className="py-1.5 px-2.5 bg-black/[0.04] dark:bg-white/[0.06] hover:bg-black/[0.08] dark:hover:bg-white/[0.1] active:scale-[0.98] border border-black/[0.08] dark:border-white/[0.08] text-apple-muted hover:text-apple-text text-[11px] font-medium rounded-lg transition-all cursor-pointer"
-                              title="Simulate position close / exit"
-                            >
-                              Exit
-                            </button>
-                          )}
-                        </div>
-
-                      </div>
-                    );
-                  })}
-                </div>
-              ) : (
-                /* No Active Positions Standby Card */
-                <div className="rounded-xl border border-black/[0.06] dark:border-white/[0.08] bg-black/[0.02] dark:bg-white/[0.02] p-3 text-center space-y-2">
-                  <div className="w-8 h-8 rounded-full bg-apple-green/10 text-apple-green mx-auto flex items-center justify-center">
-                    <CheckCircle2 className="w-4 h-4" />
-                  </div>
-                  <div>
-                    <div className="text-xs font-medium text-apple-text">
-                      No Active Buy / Sell Positions
-                    </div>
-                    <div className="text-[11px] text-apple-muted mt-0.5 leading-relaxed">
-                      Autonomous Engine is actively scanning real-time breakout / breakdown confirmation across 9 quantitative models.
-                    </div>
-                  </div>
-
-                  {/* Trigger Test Signal Button */}
-                  {onSimulateSignal && (
-                    <button
-                      onClick={() => {
-                        playRetroSound('signal');
-                        onSimulateSignal();
-                      }}
-                      className="mt-1 w-full py-1.5 px-3 bg-apple-blue/10 hover:bg-apple-blue/20 text-apple-blue dark:text-apple-cyan border border-apple-blue/25 rounded-lg text-xs font-semibold flex items-center justify-center gap-1.5 transition-all cursor-pointer"
-                    >
-                      <Zap className="w-3.5 h-3.5" />
-                      <span>Simulate Active Signal</span>
-                    </button>
-                  )}
-                </div>
-              )}
-            </div>
-
-            {/* 2. RECENT NOTIFICATION EVENTS LOG */}
-            {notifications.length > 0 && (
-              <div className="order-1 pt-2 border-t border-black/[0.06] dark:border-white/[0.06]">
+            {/* 0. Setups about to trigger (Signal Radar, armed only) */}
+            {nearEntries.length > 0 && (
+              <section>
                 <div className="text-[10px] font-semibold text-apple-dim uppercase tracking-wider mb-2 flex items-center justify-between">
-                  <span>Recent Signal Events</span>
-                  <span className="font-mono text-apple-muted text-[10px]">
-                    {notifications.length} logged
-                  </span>
+                  <span>Near entry ({nearEntries.length})</span>
+                  <span className="text-apple-blue font-mono">RADAR</span>
                 </div>
-
-                <div className="space-y-1.5 max-h-48 overflow-y-auto">
-                  {sortedNotifications.slice(0, 8).map((notif) => (
-                    <div
-                      key={notif.id}
-                      className="p-2 rounded-lg bg-black/[0.02] dark:bg-white/[0.03] border border-black/[0.04] dark:border-white/[0.06] flex items-center justify-between gap-2"
+                <div className="space-y-1.5">
+                  {nearEntries.map((g) => (
+                    <button
+                      key={g.key}
+                      type="button"
+                      onClick={() => {
+                        playRetroSound('select');
+                        if (onFocusAlgo) onFocusAlgo(g.algos[0].id, g.asset);
+                        setIsOpen(false);
+                      }}
+                      className="w-full text-left p-2 rounded-lg border border-apple-blue/25 bg-apple-blue/[0.04] hover:bg-apple-blue/[0.08] transition-colors"
                     >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <span
-                            className={`w-1.5 h-1.5 rounded-full ${
-                              notif.type === 'NEW_SIGNAL'
-                                ? notif.direction === 'LONG'
-                                  ? 'bg-apple-green'
-                                  : 'bg-apple-red'
-                                : notif.type === 'SIGNAL_EXIT'
-                                ? 'bg-apple-orange'
-                                : 'bg-apple-cyan'
-                            }`}
-                          />
-                          <span className="font-semibold text-apple-text truncate text-[11px]">
-                            {notif.title}
-                          </span>
-                        </div>
-                        <div className="text-[10px] text-apple-muted truncate mt-0.5">
-                          {notif.strategy}
-                          {notif.price && ` @ $${Number(notif.price).toLocaleString()}`}
-                          {notif.pnl && ` (${notif.pnl})`}
-                        </div>
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[11px] font-semibold text-apple-text truncate">
+                          {g.direction === 'SHORT' ? '▼' : '▲'} {g.algos.map((a) => a.name).join(' · ')}
+                        </span>
+                        <span className="text-[10px] text-apple-muted">{ASSET_LABEL[g.asset]}</span>
                       </div>
-
-                      <div className="text-[10px] text-apple-dim font-mono tabular-nums whitespace-nowrap">
-                        {notif.timestamp}
+                      <div className="text-[10px] text-apple-muted mt-0.5">
+                        {needsText(g)} · {distanceText(g.distance_pct, g.distance_atr)}
                       </div>
-                    </div>
+                    </button>
                   ))}
                 </div>
-              </div>
+              </section>
             )}
 
+            {/* 1. Algos currently in a position, both assets */}
+            <section>
+              <div className="text-[10px] font-semibold text-apple-dim uppercase tracking-wider mb-2 flex items-center justify-between">
+                <span>Active Algos ({activeCount})</span>
+                {activeCount > 0 && <span className="text-apple-green font-mono">● LIVE</span>}
+              </div>
+              {activeCount > 0 ? (
+                <div className="space-y-2">
+                  {activeAlgos.map((algo) => (
+                    <ActiveAlgoCard
+                      key={`${algo.asset}-${algo.strategy_id}`}
+                      algo={algo}
+                      markPrice={markFor(algo.asset) || algo.current_price}
+                      onFocus={() => {
+                        playRetroSound('select');
+                        if (onFocusAlgo) onFocusAlgo(algo.strategy_id, algo.asset);
+                        setIsOpen(false);
+                      }}
+                    />
+                  ))}
+                </div>
+              ) : (
+                <div className="rounded-xl border border-black/[0.06] dark:border-white/[0.08] bg-black/[0.02] dark:bg-white/[0.02] p-3 flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-apple-green shrink-0" />
+                  <span className="text-[11px] text-apple-muted">
+                    No algo is in a position. All {standbyAlgos.length} algos are scanning for their next entry.
+                  </span>
+                </div>
+              )}
+            </section>
+
+            {/* 2. Activation / deactivation history */}
+            <section className="pt-2 border-t border-black/[0.06] dark:border-white/[0.06]">
+              <div className="text-[10px] font-semibold text-apple-dim uppercase tracking-wider mb-2 flex items-center justify-between">
+                <span>Recent Activity</span>
+                <span className="font-mono text-apple-muted">{events.length} events</span>
+              </div>
+              {events.length > 0 ? (
+                <div className="space-y-1.5 max-h-64 overflow-y-auto">
+                  {events.map((event) => <EventRow key={event.event_key} event={event} />)}
+                </div>
+              ) : (
+                <div className="text-[11px] text-apple-muted px-1">No algo activity yet.</div>
+              )}
+            </section>
+
+            {/* 3. Standby algos */}
+            {standbyAlgos.length > 0 && (
+              <section className="pt-2 border-t border-black/[0.06] dark:border-white/[0.06]">
+                <div className="text-[10px] font-semibold text-apple-dim uppercase tracking-wider mb-2 flex items-center gap-1">
+                  <ShieldCheck className="w-3 h-3" />
+                  <span>Standby (flat, waiting for entry)</span>
+                </div>
+                <div className="flex flex-wrap gap-1">
+                  {standbyAlgos.map((algo) => (
+                    <span
+                      key={`${algo.asset}-${algo.strategy_id}`}
+                      className="text-[10px] px-1.5 py-0.5 rounded bg-black/[0.04] dark:bg-white/[0.06] text-apple-muted"
+                    >
+                      {algo.strategy_name} · {ASSET_LABEL[algo.asset] || algo.asset}
+                    </span>
+                  ))}
+                </div>
+              </section>
+            )}
           </div>
 
-          {/* Footer Telemetry */}
           <div className="mt-3 pt-2.5 border-t border-black/[0.08] dark:border-white/[0.08] flex items-center justify-between text-[10px] text-apple-dim">
-            <span className="flex items-center gap-1">
+            <span className="flex items-center gap-2">
               <Activity className="w-3 h-3 text-apple-cyan" />
-              <span>BTC: {formatPrice(currentBtcPrice)}</span>
-              <span>{selectedAsset === 'ETHUSDT' ? 'ETH' : 'BTC'}: {formatPrice(currentBtcPrice)}</span>
+              <span>BTC: {btcPrice ? formatPrice(btcPrice) : '—'}</span>
+              <span>ETH: {ethPrice ? formatPrice(ethPrice) : '—'}</span>
             </span>
-            <span className="font-mono">Autonomous Core v2.4</span>
+            <span className="font-mono">Times in WIB (UTC+7)</span>
           </div>
-
         </div>
       )}
     </div>

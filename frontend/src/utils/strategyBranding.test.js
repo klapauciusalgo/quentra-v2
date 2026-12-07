@@ -9,9 +9,12 @@ const EXPECTED_NAMES = {
   'pippo-30m-short-v2-b': 'Velora',
   'pippo-30m-short-v2-c': 'Sorevia',
   'pippo-30m-alpha': 'Aurelis',
+  'pippo-30m-alpha-v2': 'Aurelis V2',
+  'pippo-30m-alpha-short': 'Aurelis Short',
   'pippo-30m-scalp': 'Tessara',
   'pippo-1h-enhanced': 'Elaris',
   'pippo-4h-original': 'Orvane',
+  'pippo-4h-original-vt': 'Orvane VT',
   'pure-macro-weekly-ma55': 'Mavora',
 };
 

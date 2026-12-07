@@ -6,7 +6,7 @@ Executes quantitative algorithmic strategy rules on-the-fly for BTCUSDT and ETHU
 - Computes Smart Money Concepts (SMC) swing highs/lows and market structure
 - Evaluates Macro Regime Filters (Weekly MA55, 4H SMA111, 1H EMA50)
 - Detects entry breakouts, dynamic breakeven locks (+0.2%), structural exits, and stop losses
-- Automatically dispatches signals to WebSocket clients and records them to Supabase
+- Automatically dispatches signals to WebSocket clients
 """
 
 import os
@@ -28,6 +28,88 @@ logger = logging.getLogger("live_signal_engine")
 logger.setLevel(logging.INFO)
 
 SUPPORTED_TIMEFRAMES = ("30m", "1h", "4h", "1d", "1w")
+CANDLE_SECONDS = {"30m": 1800, "1h": 3600, "4h": 14400, "1d": 86400, "1w": 604800}
+# When several timeframes close at the same instant, higher timeframes are
+# applied first so lower-timeframe rules see the freshly closed regime bar.
+CATCH_UP_TF_ORDER = {"1w": 0, "1d": 1, "4h": 2, "1h": 3, "30m": 4}
+MAX_LIVE_GAP_BARS = 1000
+
+
+class _NullBroadcaster:
+    """Swallows events produced while replaying already-closed candles."""
+
+    async def broadcast(self, event: dict) -> None:
+        return None
+
+
+def vol_target_size(
+    closes_4h: pd.DataFrame,
+    as_of_close_ms: int,
+    target: float,
+    lookback_days: int = 30,
+) -> float:
+    """Position size = min(1, target / annualised 30-day realised volatility).
+
+    Daily closes are taken from the 4H stream (the 20:00 UTC bar closes exactly
+    at the daily close), so the size is deterministic regardless of whether
+    the 1D or 4H candle event arrives first. Only candles closed at or before
+    ``as_of_close_ms`` are used. Returns 1.0 when history is insufficient.
+    """
+    if closes_4h is None or closes_4h.empty or not target:
+        return 1.0
+    open_ms = _frame_open_ms(closes_4h)
+    close_ms = open_ms + CANDLE_SECONDS["4h"] * 1000
+    hour = (open_ms // 3_600_000) % 24
+    daily = closes_4h.loc[(hour == 20) & (close_ms <= int(as_of_close_ms)), "close"].astype(float)
+    if len(daily) < lookback_days + 1:
+        return 1.0
+    returns = daily.iloc[-(lookback_days + 1):].pct_change().dropna()
+    vol = float(returns.std(ddof=1)) * np.sqrt(365.0)
+    if not np.isfinite(vol) or vol <= 0:
+        return 1.0
+    return round(min(1.0, float(target) / vol), 4)
+
+
+def _utc_iso(epoch_seconds: int) -> str:
+    return datetime.fromtimestamp(int(epoch_seconds), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class _EventStamper:
+    """Adds the candle-close event time and timeframe to every broadcast."""
+
+    def __init__(self, inner: Any, event_time: str, timeframe: str):
+        self._inner = inner
+        self._event_time = event_time
+        self._timeframe = timeframe
+
+    async def broadcast(self, event: dict) -> None:
+        if isinstance(event, dict):
+            event.setdefault("event_time", self._event_time)
+            event.setdefault("timeframe", self._timeframe)
+        await self._inner.broadcast(event)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def _drive_coroutine(coro):
+    """Run a coroutine that never suspends (null broadcaster) from sync code."""
+    try:
+        coro.send(None)
+    except StopIteration as stop:
+        return stop.value
+    coro.close()
+    raise RuntimeError("catch-up coroutine suspended unexpectedly")
+
+
+def _candle_close_ms(open_ms: int, timeframe: str) -> int:
+    return int(open_ms) + CANDLE_SECONDS[timeframe] * 1000
+
+
+def _frame_open_ms(df: pd.DataFrame) -> pd.Series:
+    if "timestamp" in df.columns:
+        return pd.to_numeric(df["timestamp"], errors="coerce").astype("int64")
+    return pd.to_numeric(df["time"], errors="coerce").astype("int64") * 1000
 
 
 
@@ -554,24 +636,41 @@ def canonicalize_trade_ledger(
 
 
 def compute_swings_arr(high_arr: np.ndarray, low_arr: np.ndarray, len_p: int):
+    """Swing highs/lows (LuxAlgo-style pivot state machine), vectorized.
+
+    For bar i (i >= len_p) the candidate pivot is bar i-len_p, compared with
+    the window max/min of bars i-len_p+1..i. A higher candidate high flips the
+    state to 0 (top), otherwise a lower candidate low flips it to 1 (bottom);
+    a top/bottom is recorded only on the bar where the state changes.
+    Output is identical to the original per-bar loop.
+    """
+    from numpy.lib.stride_tricks import sliding_window_view
+
+    high_arr = np.asarray(high_arr, dtype=float)
+    low_arr = np.asarray(low_arr, dtype=float)
     n = len(high_arr)
     top = np.zeros(n)
     btm = np.zeros(n)
-    os_state = 0
-    for i in range(len_p, n):
-        upper = np.max(high_arr[i - len_p + 1 : i + 1])
-        lower = np.min(low_arr[i - len_p + 1 : i + 1])
-        hl = high_arr[i - len_p]
-        ll = low_arr[i - len_p]
-        prev_os = os_state
-        if hl > upper:
-            os_state = 0
-        elif ll < lower:
-            os_state = 1
-        if os_state == 0 and prev_os != 0:
-            top[i] = hl
-        if os_state == 1 and prev_os != 1:
-            btm[i] = ll
+    if len_p < 1 or n <= len_p:
+        return top, btm
+
+    idx = np.arange(len_p, n)
+    upper = sliding_window_view(high_arr, len_p).max(axis=1)[idx - len_p + 1]
+    lower = sliding_window_view(low_arr, len_p).min(axis=1)[idx - len_p + 1]
+    hl = high_arr[idx - len_p]
+    ll = low_arr[idx - len_p]
+
+    event = np.full(len(idx), -1)
+    event[ll < lower] = 1
+    event[hl > upper] = 0  # the "top" branch wins when both conditions hold
+    last_event = np.maximum.accumulate(np.where(event >= 0, np.arange(len(idx)), -1))
+    os_state = np.where(last_event >= 0, event[np.maximum(last_event, 0)], 0)
+    prev_os = np.r_[0, os_state[:-1]]
+
+    is_top = (os_state == 0) & (prev_os != 0)
+    is_btm = (os_state == 1) & (prev_os != 1)
+    top[idx[is_top]] = hl[is_top]
+    btm[idx[is_btm]] = ll[is_btm]
     return top, btm
 
 def standardize_candle_df(df: pd.DataFrame) -> pd.DataFrame:
@@ -614,6 +713,16 @@ class StrategyModel:
         self.target_tp = 0.0
         self.partial_taken = False
         self.partial_exit_price = 0.0
+        # Fraction of capital deployed (1.0 = full size). Only strategies with
+        # a ``vol_target`` config size below 1.0.
+        self.position_size = 1.0
+        # Protection/exit set fixed at entry. "strong_bull" only exists for
+        # models with a ``strong_bull`` config (Aurelis).
+        self.trade_mode = "normal"
+        # Trailing stop anchor (best close since entry) for models with ``trail_pct``.
+        self.trail_extreme = 0.0
+        # Per-condition regime state for models with a multi-part regime (radar display).
+        self.regime_detail: Optional[list] = None
         
         # Live market telemetry
         self.next_entry_trigger = 0.0
@@ -645,8 +754,10 @@ def create_strategy_catalog(symbol: str = "BTCUSDT") -> Dict[str, StrategyModel]
                 "maj_swing": 50,
                 "ent_swing": 16,
                 "ex_swing": 48,
-                "sl_pct": 0.08,
-                "be_pct": 0.05,
+                # v2 (Dec 2026): tighter stop and earlier breakeven, was 0.08 / 0.05.
+                # See research/elaris-2026-12.
+                "sl_pct": 0.05,
+                "be_pct": 0.04,
                 "tp_pct": 0.75,
                 "regime": "4h_sma111"
             },
@@ -664,7 +775,19 @@ def create_strategy_catalog(symbol: str = "BTCUSDT") -> Dict[str, StrategyModel]
                 "sl_pct": 0.05,
                 "be_pct": 0.03,
                 "tp_pct": 0.75,
-                "regime": "4h_sma111_and_1h_ema50"
+                "regime": "4h_sma111_and_1h_ema50",
+                # v2 (Dec 2026) strong-bull mode, decided at entry: daily close
+                # >= SMA200 and 90-day return > +20%. Such trades use a 15%
+                # stop, no breakeven, and exit when the daily close falls below
+                # the daily SMA50 instead of on the 96-bar structural floor.
+                # Selected in research/aurelis-2026-12 (IS 2020-2023, OOS 2024-2026, BTC and ETH).
+                "strong_bull": {
+                    "mom_lookback_days": 90,
+                    "mom_min": 0.20,
+                    "sl_pct": 0.15,
+                    "be_pct": 0.0,
+                    "exit": "daily_sma50",
+                },
             },
             symbol=sym
         ),
@@ -752,6 +875,28 @@ def create_strategy_catalog(symbol: str = "BTCUSDT") -> Dict[str, StrategyModel]
             },
             symbol=sym
         ),
+        "pippo-4h-original-vt": StrategyModel(
+            strat_id="pippo-4h-original-vt",
+            name="Orvane VT",
+            tf="4h",
+            direction="LONG",
+            config={
+                # Identical signal rules to pippo-4h-original (Orvane).
+                "maj_swing": 50,
+                "ent_swing": 5,
+                "ex_swing": 5,
+                "sl_pct": 0.15,
+                "be_pct": 0.0,
+                "tp_pct": 0.75,
+                "regime": "4h_sma111",
+                # Only the position size differs: min(1, 40% / 30-day vol),
+                # fixed at entry. Selected on 2018-2023 data in the Dec 2026
+                # quant study (research/quant-2026-12).
+                "vol_target": 0.40,
+                "vol_lookback_days": 30,
+            },
+            symbol=sym
+        ),
         "pippo-30m-scalp": StrategyModel(
             strat_id="pippo-30m-scalp",
             name="Tessara",
@@ -794,7 +939,9 @@ def create_strategy_catalog(symbol: str = "BTCUSDT") -> Dict[str, StrategyModel]
             config={
                 "regime": "weekly_ma55_close",
                 "execution": "weekly_ma55_regime",
-                "mode": "long_short",
+                # BTC's published cycle model flips long/short. The ETH model
+                # is documented and backtested as long-only (cash below MA55).
+                "mode": "long_only" if sym == "ETHUSDT" else "long_short",
                 "sl_pct": 0.0,
                 "be_pct": 0.0,
                 "tp_pct": 0.0,
@@ -802,6 +949,53 @@ def create_strategy_catalog(symbol: str = "BTCUSDT") -> Dict[str, StrategyModel]
             symbol=sym
         )
     }
+    # Aurelis entry gate + earlier breakeven (research/aurelis-eth-2026-12):
+    # skip entries after a >10% 30-day fall, breakeven at +2.5% in normal mode.
+    # ETH Aurelis runs it directly; on BTC it is a separate algo (Aurelis V2)
+    # next to the original Aurelis.
+    v2_rules = {"mom30_min": -0.10, "be_pct": 0.025}
+    if sym == "ETHUSDT":
+        catalog["pippo-30m-alpha"].config.update(v2_rules)
+    else:
+        v2 = StrategyModel(
+            strat_id="pippo-30m-alpha-v2",
+            name="Aurelis V2",
+            tf="30m",
+            direction="LONG",
+            config={**{k: (dict(v) if isinstance(v, dict) else v) for k, v in catalog["pippo-30m-alpha"].config.items()}, **v2_rules},
+            symbol=sym,
+        )
+        # keep Aurelis V2 right after Aurelis in the catalog order
+        ordered = {}
+        for key, model in catalog.items():
+            ordered[key] = model
+            if key == "pippo-30m-alpha":
+                ordered["pippo-30m-alpha-v2"] = v2
+        catalog = ordered
+
+    if sym == "BTCUSDT":
+        # Experimental, BTC only (research/aurelis-short-2026-12): mirrored Aurelis
+        # breakdowns, traded only early in a macro bear market.
+        catalog["pippo-30m-alpha-short"] = StrategyModel(
+            strat_id="pippo-30m-alpha-short",
+            name="Aurelis Short",
+            tf="30m",
+            direction="SHORT",
+            config={
+                "maj_swing": 100,
+                "ent_swing": 48,
+                "ex_swing": 192,
+                "sl_pct": 0.05,
+                "be_pct": 0.03,
+                "tp_pct": 0.75,
+                "trail_pct": 0.10,
+                "regime": "weekly_bear_4h_1h_quality",
+                "max_below_d200": 0.25,
+                "max_vol30": 0.70,
+                "experimental": True,
+            },
+            symbol=sym
+        )
     for strategy_id, model in catalog.items():
         branding = get_strategy_branding(strategy_id)
         if branding:
@@ -826,6 +1020,10 @@ class LiveSignalEngine:
         self.candle_buffers_eth: Dict[str, pd.DataFrame] = {}
         
         # Registered automated strategy models
+        from signal_radar import RadarTracker
+
+        self.radar_tracker = RadarTracker()
+        self._radar_last_eval = 0.0
         self.strategies: Dict[str, StrategyModel] = create_strategy_catalog("BTCUSDT")
         self.strategies_eth: Dict[str, StrategyModel] = create_strategy_catalog("ETHUSDT")
 
@@ -895,8 +1093,13 @@ class LiveSignalEngine:
             logger.warning("[LEDGER-REPAIR] Canonicalized duplicate trade rows for %s", sym)
         return changed
 
-    def initialize_with_parquets(self, parquet_dfs: dict, symbol: str = "BTCUSDT"):
-        """Warm up engine with historical parquet bars and sync initial state for the given asset."""
+    def initialize_with_parquets(self, parquet_dfs: dict, symbol: str = "BTCUSDT", replay_squeeze_models: bool = True):
+        """Warm up engine with historical parquet bars and sync initial state for the given asset.
+
+        ``replay_squeeze_models`` re-derives Novera/Kairon trades with the
+        separate backtest-style replay. The cursor catch-up path disables it:
+        there the live closed-candle rules are the single source of trades.
+        """
         sym = symbol.upper()
         buffers = self.get_candle_buffers(sym)
         try:
@@ -925,7 +1128,7 @@ class LiveSignalEngine:
             # Rebuild deterministic Pippo 30m closes from the canonical candle
             # stream and persist any terminal trades missing from the runtime
             # overlay. This makes a valid close survive a cold backend restart.
-            for replay_id in ("pippo-30m-new-gen", "pippo-30m-grd"):
+            for replay_id in ("pippo-30m-new-gen", "pippo-30m-grd") if replay_squeeze_models else ():
                 replay_model = self.get_model(replay_id, symbol=sym)
                 if replay_model:
                     self._sync_pippo_new_gen(replay_model, sym)
@@ -947,6 +1150,149 @@ class LiveSignalEngine:
             logger.info(f"Autonomous Live Signal Engine initialized for {sym}. Latest price: ${self.get_last_price(sym):,.2f}")
         except Exception as e:
             logger.error(f"Failed to initialize Live Signal Engine for {sym}: {e}", exc_info=True)
+
+    # ------------------------------------------------------------------
+    # Closed-candle cursor and catch-up replay
+    # ------------------------------------------------------------------
+    def _cursor_path(self) -> str:
+        backend_dir = os.path.dirname(os.path.abspath(__file__))
+        return os.path.join(backend_dir, "runtime", "engine_cursor.json")
+
+    def _read_cursor_file(self) -> dict:
+        try:
+            with open(self._cursor_path(), "r") as f:
+                data = json.load(f)
+            return data if isinstance(data, dict) else {}
+        except (OSError, ValueError):
+            return {}
+
+    def get_processed_cursor(self, symbol: str = "BTCUSDT") -> Dict[str, int]:
+        """Close time (ms) of the last candle evaluated per timeframe."""
+        raw = self._read_cursor_file().get(symbol.upper(), {})
+        cursor = {}
+        if isinstance(raw, dict):
+            for tf, value in raw.items():
+                try:
+                    cursor[tf] = int(value)
+                except (TypeError, ValueError):
+                    continue
+        return cursor
+
+    def _store_processed_cursor(self, symbol: str, updates: Dict[str, int]) -> None:
+        if getattr(self, "_cursor_persistence_disabled", False):
+            return
+        sym = symbol.upper()
+        data = self._read_cursor_file()
+        current = data.get(sym) if isinstance(data.get(sym), dict) else {}
+        for tf, close_ms in updates.items():
+            current[tf] = max(int(current.get(tf, 0) or 0), int(close_ms))
+        data[sym] = current
+        path = self._cursor_path()
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            tmp_path = f"{path}.tmp"
+            with open(tmp_path, "w") as f:
+                json.dump(data, f, indent=2, sort_keys=True)
+            os.replace(tmp_path, path)
+        except OSError as exc:
+            logger.warning(f"Could not persist engine cursor for {sym}: {exc}")
+
+    def _replay_closed_candles(self, events: list, symbol: str) -> None:
+        """Feed already-closed candles through the live closed-candle rules."""
+        events = sorted(events, key=lambda ev: (ev[0], CATCH_UP_TF_ORDER.get(ev[1], 9)))
+        previous = getattr(self, "_catching_up", False)
+        self._catching_up = True
+        try:
+            for _, tf, candle in events:
+                _drive_coroutine(self.on_kline_closed(tf, candle, _NullBroadcaster(), symbol=symbol))
+        finally:
+            self._catching_up = previous
+
+    def initialize_with_catch_up(self, parquet_dfs: dict, symbol: str = "BTCUSDT") -> int:
+        """Warm up from the persisted cursor and replay every candle closed since.
+
+        Without this, candles that closed while the backend was down were
+        never evaluated: entries, exits, stops and breakevens in that window
+        were silently skipped. Returns the number of replayed candles.
+        """
+        sym = symbol.upper()
+        frames = {
+            tf: df for tf, df in (parquet_dfs or {}).items()
+            if tf in CANDLE_SECONDS and df is not None and not df.empty
+        }
+        latest_close = {
+            tf: _candle_close_ms(int(_frame_open_ms(df).iloc[-1]), tf)
+            for tf, df in frames.items()
+        }
+        cursor = self.get_processed_cursor(sym)
+        pending = {
+            tf for tf in frames
+            if tf in cursor and cursor[tf] < latest_close[tf]
+        }
+        if not pending:
+            # With a cursor the ledger is already current; without one (first
+            # run) keep the legacy squeeze replay to seed state.
+            self.initialize_with_parquets(parquet_dfs, sym, replay_squeeze_models=not cursor)
+            self._store_processed_cursor(sym, latest_close)
+            return 0
+
+        warm, events = {}, []
+        for tf, df in frames.items():
+            close_ms = _frame_open_ms(df) + CANDLE_SECONDS[tf] * 1000
+            limit = cursor.get(tf, latest_close[tf])
+            warm[tf] = df[close_ms <= limit]
+            for row in df[close_ms > limit].itertuples(index=False):
+                row = row._asdict()
+                open_ms = int(row.get("timestamp", int(row.get("time", 0)) * 1000))
+                events.append((_candle_close_ms(open_ms, tf), tf, {
+                    "time": open_ms // 1000,
+                    "timestamp": open_ms,
+                    "open": float(row["open"]),
+                    "high": float(row["high"]),
+                    "low": float(row["low"]),
+                    "close": float(row["close"]),
+                    "volume": float(row.get("volume", 0.0) or 0.0),
+                }))
+
+        logger.info(
+            "[CATCH-UP] %s: replaying %s closed candles missed since %s",
+            sym,
+            len(events),
+            {tf: datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M") for tf, ms in cursor.items()},
+        )
+        self.initialize_with_parquets(warm, sym, replay_squeeze_models=False)
+        self._replay_closed_candles(events, sym)
+        self._store_processed_cursor(sym, latest_close)
+        self._evaluate_all_models_initial(sym)
+        return len(events)
+
+    async def _fill_live_gap(self, sym: str, tf: str, missing_from_ms: int, until_open_ms: int) -> None:
+        """Evaluate candles skipped while the kline stream was disconnected."""
+        try:
+            import asyncio
+            from binance_ws import fetch_binance_klines_rest
+
+            bars = await asyncio.to_thread(
+                fetch_binance_klines_rest,
+                sym,
+                tf,
+                MAX_LIVE_GAP_BARS,
+                missing_from_ms,
+            )
+        except Exception as exc:
+            logger.warning(f"[GAP] Could not fetch missing {sym} {tf} candles: {exc}")
+            return
+        missed = [
+            bar for bar in bars or []
+            if missing_from_ms <= int(bar["timestamp"]) < until_open_ms
+        ]
+        if not missed:
+            return
+        logger.warning(f"[GAP] Replaying {len(missed)} missed {sym} {tf} candles before live evaluation")
+        self._replay_closed_candles(
+            [(_candle_close_ms(int(bar["timestamp"]), tf), tf, bar) for bar in missed],
+            sym,
+        )
 
     def _update_macro_indicators(self, symbol: str = "BTCUSDT"):
         """Update Weekly MA55, 4H SMA111, and 1H EMA50 dynamically from rolling buffers."""
@@ -983,6 +1329,20 @@ class LiveSignalEngine:
                 macro["ema50_1h"] = float(df_1h["close"].ewm(span=50, adjust=False).mean().iloc[-1])
                 macro["close_1h"] = float(df_1h["close"].iloc[-1])
                 macro["is_1h_bullish"] = macro["close_1h"] >= macro["ema50_1h"]
+
+            # 4. Daily trend state (Aurelis strong-bull mode): latest closed daily candle.
+            if "1d" in buffers and not buffers["1d"].empty:
+                d_close = buffers["1d"]["close"].astype(float).to_numpy()
+                macro["close_1d"] = float(d_close[-1])
+                macro["sma50_1d"] = float(d_close[-50:].mean()) if len(d_close) >= 50 else None
+                macro["sma200_1d"] = float(d_close[-200:].mean()) if len(d_close) >= 200 else None
+                macro["mom90_1d"] = float(d_close[-1] / d_close[-91] - 1.0) if len(d_close) >= 91 and d_close[-91] > 0 else None
+                macro["mom30_1d"] = float(d_close[-1] / d_close[-31] - 1.0) if len(d_close) >= 31 and d_close[-31] > 0 else None
+                if len(d_close) >= 31 and (d_close[-31:] > 0).all():
+                    log_r = np.diff(np.log(d_close[-31:]))
+                    macro["vol30_1d"] = float(np.std(log_r, ddof=1) * np.sqrt(365.0))
+                else:
+                    macro["vol30_1d"] = None
 
             # Macro regime summary
             ma55 = macro["weekly_ma55"]
@@ -1056,7 +1416,17 @@ class LiveSignalEngine:
                 be_active = bool(last_trade.get("be_activated", False))
                 partial_taken = bool(last_trade.get("partial_taken", False))
                 partial_exit_price = float(last_trade.get("partial_exit_price", 0.0) or 0.0)
+                model.position_size = float(
+                    last_trade.get("position_size")
+                    or (strat_data.get("active_ticket") or {}).get("position_size")
+                    or 1.0
+                )
 
+                model.trade_mode = str(
+                    last_trade.get("trade_mode")
+                    or (strat_data.get("active_ticket") or {}).get("trade_mode")
+                    or "normal"
+                )
                 model.direction = str(last_trade.get("side") or model.direction).upper()
                 model.position_status = "OPEN"
                 model.entry_price = entry_p
@@ -1070,7 +1440,17 @@ class LiveSignalEngine:
                 model.partial_exit_price = partial_exit_price
                 model.active_ticket = strat_data.get("active_ticket")
 
+                trail_cfg = float(model.config.get("trail_pct", 0.0) or 0.0)
+                if trail_cfg > 0 and curr_sl > 0:
+                    # Rebuild the trailing anchor from the persisted stop (never looser than entry).
+                    model.trail_extreme = (
+                        min(entry_p, curr_sl / (1.0 + trail_cfg)) if model.direction == "SHORT"
+                        else max(entry_p, curr_sl / (1.0 - trail_cfg))
+                    )
+                else:
+                    model.trail_extreme = entry_p
                 sl_pct = model.config.get("sl_pct", 0.0)
+                sl_pct, restored_be_pct = self._protection(model, sl_pct, model.config.get("be_pct", 0.0))
                 normalized_sl = round(
                     entry_p * (1.0 - sl_pct if model.direction == "LONG" else 1.0 + sl_pct),
                     2,
@@ -1085,7 +1465,7 @@ class LiveSignalEngine:
                 # Strategies without a breakeven rule must always restore the
                 # configured hard stop. Older records may contain a stop from
                 # a previous generic BE implementation.
-                elif model.config.get("be_pct", 0.0) <= 0:
+                elif restored_be_pct <= 0:
                     model.be_active = False
                     model.current_sl = normalized_sl
                     if model.active_ticket:
@@ -1259,6 +1639,17 @@ class LiveSignalEngine:
         entry_row = valid.iloc[entry_idx]
         desired_side = str(sides[-1])
         entry_time = str(entry_row.get("datetime") or datetime.fromtimestamp(int(entry_row["time"]), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
+
+        if model.config.get("mode") == "long_only" and desired_side == "SHORT":
+            # Long-only regime model: stay in cash below the weekly MA55.
+            if model.position_status == "OPEN":
+                self._close_position(
+                    model,
+                    float(entry_row["close"]),
+                    "Weekly_MA55_Regime_Flip",
+                    exit_time=entry_time,
+                )
+            return
 
         is_same_position = (
             model.position_status == "OPEN"
@@ -1541,12 +1932,41 @@ class LiveSignalEngine:
             model.regime_ok = macro["is_4h_bullish"]
         elif regime_rule == "4h_sma111_and_1h_ema50":
             model.regime_ok = macro["is_4h_bullish"] and macro["is_1h_bullish"]
+            mom_min = cfg.get("mom30_min")
+            if mom_min is not None:
+                # Aurelis V2 / ETH: skip breakouts after a sharp 30-day fall (research/aurelis-eth-2026-12).
+                mom30 = macro.get("mom30_1d")
+                mom_ok = mom30 is not None and mom30 >= float(mom_min)
+                model.regime_detail = [
+                    {"code": "4h", "label": "4H close above SMA111", "ok": bool(macro["is_4h_bullish"])},
+                    {"code": "1h", "label": "1H close above EMA50", "ok": bool(macro["is_1h_bullish"])},
+                    {"code": "mom30", "label": f"30-day change above {float(mom_min) * 100:.0f}%", "ok": mom_ok},
+                ]
+                model.regime_ok = model.regime_ok and mom_ok
         elif regime_rule == "weekly_ma55_and_4h_sma111":
             model.regime_ok = (not macro["is_weekly_bullish"]) and (not macro["is_4h_bullish"])
         elif regime_rule == "weekly_ma55":
             model.regime_ok = not macro["is_weekly_bullish"]
         elif regime_rule == "weekly_ma55_close":
             model.regime_ok = macro["is_weekly_bullish"]
+        elif regime_rule == "weekly_bear_4h_1h_quality":
+            # Decided on the bar's own close (not the live ticker) so replays match.
+            bar_close = float(closes[-1])
+            sma200 = macro.get("sma200_1d")
+            vol30 = macro.get("vol30_1d")
+            max_below = float(cfg.get("max_below_d200", 0.25))
+            max_vol = float(cfg.get("max_vol30", 0.70))
+            detail = [
+                {"code": "weekly", "label": "Weekly close below MA55", "ok": not macro["is_weekly_bullish"]},
+                {"code": "4h", "label": "4H close below SMA111", "ok": not macro["is_4h_bullish"]},
+                {"code": "1h", "label": "1H close below EMA50", "ok": not macro["is_1h_bullish"]},
+                {"code": "d200", "label": f"Not more than {max_below * 100:.0f}% below the daily SMA200",
+                 "ok": bool(sma200) and bar_close / sma200 - 1.0 > -max_below},
+                {"code": "vol", "label": f"30-day volatility below {max_vol * 100:.0f}%",
+                 "ok": vol30 is not None and vol30 < max_vol},
+            ]
+            model.regime_detail = detail
+            model.regime_ok = all(d["ok"] for d in detail)
         else:
             model.regime_ok = True
 
@@ -1598,6 +2018,17 @@ class LiveSignalEngine:
                         model.distance_to_trigger_pct = round(((price - model.next_entry_trigger) / price) * 100.0, 2)
 
         self.last_ticker_update_ms[sym] = int(timestamp)
+
+        # Signal Radar alerts: evaluated on live prices, at most every 2 seconds.
+        now = time.time()
+        if self.is_initialized and now - self._radar_last_eval >= 2.0:
+            self._radar_last_eval = now
+            try:
+                from signal_radar import build_radar
+
+                events.extend(self.radar_tracker.update(build_radar(self), now=now))
+            except Exception as exc:
+                logger.debug(f"Signal radar evaluation failed: {exc}")
         return events
 
     def _evaluate_closed_position(
@@ -1607,6 +2038,7 @@ class LiveSignalEngine:
         candle_time: str,
         high_price: Optional[float] = None,
         low_price: Optional[float] = None,
+        open_price: Optional[float] = None,
     ) -> list[dict]:
         """Apply protection rules from candle extremes and structure from close."""
         if model.position_status != "OPEN":
@@ -1614,6 +2046,21 @@ class LiveSignalEngine:
 
         high_price = close_price if high_price is None else float(high_price)
         low_price = close_price if low_price is None else float(low_price)
+        open_price = None if open_price is None else float(open_price)
+
+        def gap_fill(level: float, adverse_if_open_below: bool) -> float:
+            """A resting stop/limit level the candle opened beyond fills at the open.
+
+            Without this the engine booked fills at prices the candle never
+            traded (e.g. a breakeven stop locked on the prior close).
+            """
+            if open_price is None or level <= 0:
+                return level
+            if adverse_if_open_below and open_price < level:
+                return open_price
+            if not adverse_if_open_below and open_price > level:
+                return open_price
+            return level
 
         sym = getattr(model, "symbol", "BTCUSDT").upper()
         fmt_sym = "ETH/USDT" if sym == "ETHUSDT" else "BTC/USDT"
@@ -1625,6 +2072,7 @@ class LiveSignalEngine:
         events = []
         cfg = model.config
         be_pct = cfg.get("be_pct", 0.0)
+        _, be_pct = self._protection(model, 0.0, be_pct)
         partial_tp = float(cfg.get("partial_tp", 0.0) or 0.0)
         partial_weight = float(cfg.get("partial_weight", 0.0) or 0.0)
         # Snapshot protection state before any BE/partial update made by this
@@ -1677,7 +2125,9 @@ class LiveSignalEngine:
         )
         if partial_hit:
             model.partial_taken = True
-            model.partial_exit_price = round(model.entry_price * (1.0 + partial_tp if model.direction == "LONG" else 1.0 - partial_tp), 2)
+            partial_level = round(model.entry_price * (1.0 + partial_tp if model.direction == "LONG" else 1.0 - partial_tp), 2)
+            # A take-profit limit the candle opened beyond fills at the open.
+            model.partial_exit_price = gap_fill(partial_level, adverse_if_open_below=(model.direction == "SHORT"))
             model.be_active = True
             model.current_sl = round(
                 model.entry_price * (1.002 if model.direction == "LONG" else 0.998),
@@ -1713,10 +2163,12 @@ class LiveSignalEngine:
         )
         if be_pct > 0 and not model.be_active and be_hit:
             model.be_active = True
-            model.current_sl = round(
-                model.entry_price * (1.002 if model.direction == "LONG" else 0.998),
-                2,
-            )
+            be_level = round(model.entry_price * (1.002 if model.direction == "LONG" else 0.998), 2)
+            # Breakeven only ever tightens the stop (a trailing stop may already be tighter).
+            if (model.current_sl <= 0
+                    or (model.direction == "LONG" and be_level > model.current_sl)
+                    or (model.direction == "SHORT" and be_level < model.current_sl)):
+                model.current_sl = be_level
             if model.active_ticket:
                 model.active_ticket["stop_loss"] = model.current_sl
             upsert_breakeven_marker()
@@ -1740,15 +2192,52 @@ class LiveSignalEngine:
             except Exception as exc:
                 logger.error(f"Error persisting breakeven state for {model.strat_id}: {exc}")
 
+        trail_pct = float(cfg.get("trail_pct", 0.0) or 0.0)
+        if trail_pct > 0 and not (hit_sl or hit_tp):
+            # Trail from the best candle close since entry; effective from the next candle.
+            ext = model.trail_extreme or model.entry_price
+            ext = min(ext, close_price) if model.direction == "SHORT" else max(ext, close_price)
+            model.trail_extreme = ext
+            level = round(ext * (1.0 + trail_pct if model.direction == "SHORT" else 1.0 - trail_pct), 2)
+            if (model.current_sl <= 0
+                    or (model.direction == "SHORT" and level < model.current_sl)
+                    or (model.direction == "LONG" and level > model.current_sl)):
+                model.current_sl = level
+                if model.active_ticket:
+                    model.active_ticket["stop_loss"] = model.current_sl
+                    model.active_ticket["trailing_active"] = True
+                try:
+                    self._persist_opened_trade(model, model.active_ticket or {})
+                except Exception as exc:
+                    logger.error(f"Error persisting trailing stop for {model.strat_id}: {exc}")
+                # Executors move the exchange-side stop on this event.
+                events.append({
+                    "type": "STOP_UPDATED",
+                    "symbol": fmt_sym,
+                    "asset": sym,
+                    "strategy_id": model.strat_id,
+                    "strategy_name": model.name,
+                    "new_stop_loss": model.current_sl,
+                    "price": close_price,
+                    "timestamp": candle_time,
+                    "candle_close": True,
+                })
+
         if hit_sl or hit_tp:
             # Conservative intrabar convention: if SL and TP are both touched,
             # assume the protective stop was hit first.
+            trailed = bool((model.active_ticket or {}).get("trailing_active"))
             exit_reason = (
-                "Fast_Breakeven" if hit_sl and be_active_before
+                "Trailing_Stop" if hit_sl and trailed
+                else "Fast_Breakeven" if hit_sl and be_active_before
                 else "Stop_Loss" if hit_sl
                 else "Take_Profit"
             )
-            exit_price = initial_sl if hit_sl else model.target_tp
+            if hit_sl:
+                # LONG stop sits below price: an open below it fills at the open.
+                exit_price = gap_fill(initial_sl, adverse_if_open_below=(model.direction == "LONG"))
+            else:
+                exit_price = gap_fill(model.target_tp, adverse_if_open_below=(model.direction == "SHORT"))
             exit_trade = self._close_position(model, exit_price, exit_reason, exit_time=candle_time)
             events.append({
                 "type": "POSITION_CLOSED",
@@ -1781,6 +2270,13 @@ class LiveSignalEngine:
         t_sec = candle.get("time") or (candle.get("timestamp", 0) // 1000)
         ts_ms = candle.get("timestamp") or (t_sec * 1000)
         curr_price = float(candle["close"])
+        # Every event decided on this candle happened at its close, not at the
+        # candle-open label used for trade/chart times. Stamp it on broadcasts.
+        binance_manager = _EventStamper(
+            binance_manager,
+            event_time=_utc_iso(int(t_sec) + CANDLE_SECONDS.get(tf, 0)),
+            timeframe=tf,
+        )
         if sym == "ETHUSDT":
             self.last_price_eth = curr_price
         else:
@@ -1789,6 +2285,19 @@ class LiveSignalEngine:
         buffers = self.get_candle_buffers(sym)
         models = self.get_models(sym)
         fmt_sym = "ETH/USDT" if sym == "ETHUSDT" else "BTC/USDT"
+
+        # A reconnecting kline stream does not resend candles that closed
+        # while it was down. Evaluate those first so no rule is skipped.
+        if (
+            not getattr(self, "_catching_up", False)
+            and tf in CANDLE_SECONDS
+            and tf in buffers
+            and not buffers[tf].empty
+        ):
+            expected_open_ms = _candle_close_ms(int(_frame_open_ms(buffers[tf]).iloc[-1]), tf)
+            if int(ts_ms) > expected_open_ms:
+                await self._fill_live_gap(sym, tf, expected_open_ms, int(ts_ms))
+                buffers = self.get_candle_buffers(sym)
 
         new_bar = {
             "time": t_sec,
@@ -1833,6 +2342,7 @@ class LiveSignalEngine:
                 new_bar["datetime"],
                 high_price=new_bar["high"],
                 low_price=new_bar["low"],
+                open_price=new_bar["open"],
             )
             for event in close_events:
                 await binance_manager.broadcast(event)
@@ -1854,6 +2364,7 @@ class LiveSignalEngine:
             if model.config.get("execution") == "weekly_ma55_regime":
                 ma55 = float(buffers[tf]["MA55"].iloc[-1]) if "MA55" in buffers[tf] and not pd.isna(buffers[tf]["MA55"].iloc[-1]) else float(pd.Series(closes).rolling(55).mean().iloc[-1])
                 desired_side = "LONG" if curr_close >= ma55 else "SHORT"
+                long_only = model.config.get("mode") == "long_only"
                 if model.position_status == "OPEN" and model.direction != desired_side:
                     exit_trade = self._close_position(model, curr_close, "Weekly_MA55_Regime_Flip", exit_time=new_bar["datetime"])
                     await binance_manager.broadcast({
@@ -1862,7 +2373,7 @@ class LiveSignalEngine:
                         "trade": exit_trade, "autonomous": True,
                         "candle_close": True, "candle_time": new_bar["datetime"],
                     })
-                if model.position_status == "FLAT":
+                if model.position_status == "FLAT" and not (long_only and desired_side == "SHORT"):
                     model.direction = desired_side
                     model.current_sl = 0.0
                     model.target_tp = 0.0
@@ -1895,18 +2406,6 @@ class LiveSignalEngine:
                     if a30 and sp and at and model.regime_ok:
                         ticket = self._open_position(model, curr_close, new_bar["datetime"])
                         logger.info(f"🚀 [AUTONOMOUS SIGNAL TRIGGERED] [{sym}] {model.direction} {model.name} @ ${curr_close:,.2f}")
-                        try:
-                            from supabase_client import record_live_signal
-                            record_live_signal({
-                                "strategy_id": model.strat_id,
-                                "symbol": sym,
-                                "type": model.direction,
-                                "price": curr_close,
-                                "confidence": ticket["confidence_pct"],
-                                "ticket": ticket
-                            })
-                        except Exception as e:
-                            logger.warning(f"Supabase signal log error: {e}")
 
                         await binance_manager.broadcast({
                             "type": "NEW_SIGNAL",
@@ -1953,19 +2452,6 @@ class LiveSignalEngine:
                     ticket = self._open_position(model, curr_close, new_bar["datetime"])
                     logger.info(f"🚀 [AUTONOMOUS SIGNAL TRIGGERED] [{sym}] {model.direction} {model.name} @ ${curr_close:,.2f}")
                     
-                    # Record to Supabase
-                    try:
-                        from supabase_client import record_live_signal
-                        record_live_signal({
-                            "strategy_id": model.strat_id,
-                            "symbol": sym,
-                            "type": model.direction,
-                            "price": curr_close,
-                            "confidence": ticket["confidence_pct"],
-                            "ticket": ticket
-                        })
-                    except Exception as e:
-                        logger.warning(f"Supabase signal log error: {e}")
 
                     # Broadcast NEW_SIGNAL automatically to all frontend WebSocket clients
                     await binance_manager.broadcast({
@@ -1982,8 +2468,13 @@ class LiveSignalEngine:
             elif model.position_status == "OPEN":
                 struct_exit = False
                 floor_level = model.structural_floor
+                exit_reason = "Structure_Exit"
 
-                if model.direction == "LONG":
+                if getattr(model, "trade_mode", "normal") == "strong_bull":
+                    # Strong-bull trades ignore the structural floor.
+                    struct_exit = self._strong_bull_exit_due(model)
+                    exit_reason = "Daily_SMA50_Exit"
+                elif model.direction == "LONG":
                     # Long structural exit: candle close breaks below exit swing floor
                     if curr_close < floor_level and prev_close >= floor_level and model.exit_confluence_ok:
                         struct_exit = True
@@ -1993,8 +2484,8 @@ class LiveSignalEngine:
                         struct_exit = True
 
                 if struct_exit:
-                    exit_trade = self._close_position(model, curr_close, "Structure_Exit", exit_time=new_bar["datetime"])
-                    logger.info(f"⏹️ [AUTONOMOUS SIGNAL EXIT] [{sym}] {model.name} closed by Structure Exit @ ${curr_close:,.2f}")
+                    exit_trade = self._close_position(model, curr_close, exit_reason, exit_time=new_bar["datetime"])
+                    logger.info(f"⏹️ [AUTONOMOUS SIGNAL EXIT] [{sym}] {model.name} closed by {exit_reason} @ ${curr_close:,.2f}")
 
                     # Broadcast SIGNAL_EXIT
                     await binance_manager.broadcast({
@@ -2016,6 +2507,53 @@ class LiveSignalEngine:
                 sym,
                 {timeframe: 0 for timeframe in SUPPORTED_TIMEFRAMES},
             )[tf] = closed_at_ms
+        if tf in CANDLE_SECONDS and not getattr(self, "_catching_up", False):
+            self._store_processed_cursor(sym, {tf: _candle_close_ms(int(ts_ms), tf)})
+
+    def _is_strong_bull(self, model: StrategyModel) -> bool:
+        """Strong-bull regime from the latest closed daily candle (models with ``strong_bull`` only, i.e. Aurelis)."""
+        cfg = model.config.get("strong_bull")
+        if not cfg:
+            return False
+        macro = self.get_macro_state(getattr(model, "symbol", "BTCUSDT"))
+        close, sma200 = macro.get("close_1d"), macro.get("sma200_1d")
+        lookback = int(cfg.get("mom_lookback_days", 90))
+        mom = macro.get("mom90_1d") if lookback == 90 else None
+        if close is None or sma200 is None or mom is None:
+            return False
+        return close >= sma200 and mom > float(cfg.get("mom_min", 0.20))
+
+    @staticmethod
+    def _protection(model: StrategyModel, sl_pct: float, be_pct: float):
+        """Stop and breakeven for the model's current trade mode."""
+        sb = model.config.get("strong_bull")
+        if sb and getattr(model, "trade_mode", "normal") == "strong_bull":
+            return float(sb.get("sl_pct", sl_pct)), float(sb.get("be_pct", 0.0))
+        return sl_pct, be_pct
+
+    def _strong_bull_exit_due(self, model: StrategyModel) -> bool:
+        """Strong-bull trades exit when the latest daily close is below the daily SMA50."""
+        if getattr(model, "trade_mode", "normal") != "strong_bull":
+            return False
+        macro = self.get_macro_state(getattr(model, "symbol", "BTCUSDT"))
+        close, sma50 = macro.get("close_1d"), macro.get("sma50_1d")
+        return close is not None and sma50 is not None and close < sma50
+
+    def _position_size_for(self, model: StrategyModel, entry_time: Optional[str]) -> float:
+        """Volatility-targeted size for strategies configured with ``vol_target``."""
+        target = float(model.config.get("vol_target", 0.0) or 0.0)
+        if target <= 0:
+            return 1.0
+        buffer_4h = self.get_candle_buffers(getattr(model, "symbol", "BTCUSDT")).get("4h")
+        if buffer_4h is None or buffer_4h.empty:
+            return 1.0
+        as_of_ms = int(_frame_open_ms(buffer_4h).iloc[-1]) + CANDLE_SECONDS["4h"] * 1000
+        try:
+            label = pd.Timestamp(str(entry_time).replace(" UTC", ""), tz="UTC")
+            as_of_ms = int(label.value // 1_000_000) + CANDLE_SECONDS.get(model.timeframe, 0) * 1000
+        except Exception:
+            pass
+        return vol_target_size(buffer_4h, as_of_ms, target, int(model.config.get("vol_lookback_days", 30)))
 
     def _open_position(self, model: StrategyModel, entry_p: float, entry_time: Optional[str] = None) -> dict:
         """Helper to open a position and construct the official live ticket."""
@@ -2023,6 +2561,9 @@ class LiveSignalEngine:
         sl_pct = cfg.get("sl_pct", 0.05)
         tp_pct = cfg.get("tp_pct", 0.75)
         be_pct = cfg.get("be_pct", 0.03)
+        model.trade_mode = "strong_bull" if self._is_strong_bull(model) else "normal"
+        model.trail_extreme = entry_p
+        sl_pct, be_pct = self._protection(model, sl_pct, be_pct)
 
         model.position_status = "OPEN"
         model.entry_price = entry_p
@@ -2032,6 +2573,7 @@ class LiveSignalEngine:
         model.be_active = False
         model.partial_taken = False
         model.partial_exit_price = 0.0
+        model.position_size = self._position_size_for(model, model.entry_time)
 
         model.current_sl = 0.0
         if sl_pct > 0:
@@ -2073,8 +2615,13 @@ class LiveSignalEngine:
             "entry_time": model.entry_time,
             "contributing_agents": ["quant", "trader", "informan"],
             "status": "LIVE_SIGNAL",
-            "execution_mode": "AUTONOMOUS_ON_THE_FLY"
+            "execution_mode": "AUTONOMOUS_ON_THE_FLY",
+            "position_size": model.position_size,
         }
+        if cfg.get("strong_bull"):
+            ticket["trade_mode"] = model.trade_mode
+            if model.trade_mode == "strong_bull":
+                ticket["exit_rule"] = "Daily close below daily SMA50"
         model.active_ticket = ticket
 
         # Build chart active markers
@@ -2148,7 +2695,12 @@ class LiveSignalEngine:
             gross_ret = remaining_ret
 
         fee = 0.0009 * 2 # roundtrip commission
-        net_ret = (gross_ret - fee) * 100.0
+        # Fees are paid on the notional actually traded, so a fractional
+        # position scales both the price move and the commission.
+        size = float(getattr(model, "position_size", 1.0) or 1.0)
+        price_ret = gross_ret
+        gross_ret = size * price_ret
+        net_ret = size * (price_ret - fee) * 100.0
 
         sym = getattr(model, "symbol", "BTCUSDT")
         fmt_sym = "ETH/USDT" if sym == "ETHUSDT" else "BTC/USDT"
@@ -2164,14 +2716,24 @@ class LiveSignalEngine:
             "exit_price": exit_p,
             "entry_time": model.entry_time,
             "exit_time": exit_time or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-            "net_return_pct": round(net_ret, 2),
-            "gross_return_pct": round(gross_ret * 100.0, 2),
+            # Stored at full precision so compounded metrics (total return,
+            # CAGR, drawdown, equity curves) carry no rounding drift; the UI
+            # formats to two decimals for display.
+            "net_return_pct": round(net_ret, 8),
+            "gross_return_pct": round(gross_ret * 100.0, 8),
             "reason": reason,
             "status": "CLOSED",
             "partial_taken": bool(model.partial_taken),
             "partial_exit_price": model.partial_exit_price if model.partial_taken else None,
             "partial_position_pct": round(partial_weight * 100.0, 2) if model.partial_taken else 0.0,
+            "position_size": size,
+            "price_return_pct": round(price_ret * 100.0, 8),
+            # Captured before the reset below; persistence used to read the
+            # already-cleared model flag and recorded every trade as no-BE.
+            "be_activated": bool(model.be_active),
         }
+        if model.config.get("strong_bull"):
+            trade_record["trade_mode"] = getattr(model, "trade_mode", "normal")
         model.recent_trades.append(trade_record)
         model.last_closed_trade = dict(trade_record)
         if hasattr(model, "synced_recent_trades"):
@@ -2184,6 +2746,9 @@ class LiveSignalEngine:
         model.be_active = False
         model.partial_taken = False
         model.partial_exit_price = 0.0
+        model.position_size = 1.0
+        model.trade_mode = "normal"
+        model.trail_extreme = 0.0
         model.current_sl = 0.0
         model.target_tp = 0.0
         model.active_ticket = None
@@ -2295,6 +2860,13 @@ class LiveSignalEngine:
                         matching_trade["partial_taken"] = trade_record.get("partial_taken", False)
                         matching_trade["partial_exit_price"] = trade_record.get("partial_exit_price")
                         matching_trade["partial_position_pct"] = trade_record.get("partial_position_pct", 0.0)
+                        if "be_activated" in trade_record:
+                            matching_trade["be_activated"] = bool(trade_record["be_activated"])
+                        if trade_record.get("position_size", 1.0) != 1.0:
+                            matching_trade["position_size"] = trade_record["position_size"]
+                            matching_trade["price_return_pct"] = trade_record.get("price_return_pct")
+                        if "trade_mode" in trade_record:
+                            matching_trade["trade_mode"] = trade_record["trade_mode"]
                     else:
                         new_trade = {
                             "trade_no": trade_no,
@@ -2307,12 +2879,17 @@ class LiveSignalEngine:
                             "gross_return_pct": trade_record.get("gross_return_pct", round(trade_record["net_return_pct"] + 0.18, 2)),
                             "net_return_pct": trade_record["net_return_pct"],
                             "exit_reason": trade_record.get("reason", "Force Close MA (-0.5%)"),
-                            "be_activated": getattr(model, "be_active", False),
+                            "be_activated": bool(trade_record.get("be_activated", getattr(model, "be_active", False))),
                             "status": "CLOSED",
                             "partial_taken": trade_record.get("partial_taken", False),
                             "partial_exit_price": trade_record.get("partial_exit_price"),
                             "partial_position_pct": trade_record.get("partial_position_pct", 0.0),
                         }
+                        if trade_record.get("position_size", 1.0) != 1.0:
+                            new_trade["position_size"] = trade_record["position_size"]
+                            new_trade["price_return_pct"] = trade_record.get("price_return_pct")
+                        if "trade_mode" in trade_record:
+                            new_trade["trade_mode"] = trade_record["trade_mode"]
                         trades.append(new_trade)
                         persisted_trade = new_trade
 
@@ -2367,7 +2944,10 @@ class LiveSignalEngine:
         # both BTC and ETH; previously ETH was persisted but never recalculated.
         try:
             from recalculate_btc_metrics import process_strategies
-            recalc_kwargs = {} if not is_eth else {
+            # clean_pure_macro is a one-time legacy migration that drops every
+            # weekly trade numbered above 6. Running it on each live close
+            # deleted the BTC weekly regime trades opened after 2025-11.
+            recalc_kwargs = {"clean_pure_macro": False} if not is_eth else {
                 "clean_pure_macro": False,
                 "apply_btc_metadata": False,
             }
@@ -2597,7 +3177,7 @@ class LiveSignalEngine:
                     updated = process_strategies(
                         runtime_path,
                         strategies=strategies,
-                        clean_pure_macro=(sym == "BTCUSDT"),
+                        clean_pure_macro=False,
                         apply_btc_metadata=(sym == "BTCUSDT"),
                     )
                     strategies[:] = updated
@@ -2737,6 +3317,10 @@ class LiveSignalEngine:
                     active_trade["partial_taken"] = model.partial_taken
                     active_trade["partial_exit_price"] = model.partial_exit_price if model.partial_taken else None
                     active_trade["partial_position_pct"] = round(float(model.config.get("partial_weight", 0.0) or 0.0) * 100.0, 2)
+                    if getattr(model, "position_size", 1.0) != 1.0:
+                        active_trade["position_size"] = model.position_size
+                    if model.config.get("strong_bull"):
+                        active_trade["trade_mode"] = getattr(model, "trade_mode", "normal")
 
                     # Add one canonical live entry and, when protected, one
                     # canonical breakeven marker. Never append runtime markers
@@ -2796,6 +3380,16 @@ class LiveSignalEngine:
         backend_dir = os.path.dirname(os.path.abspath(__file__))
         project_root = os.path.dirname(backend_dir)
         runtime_path = bootstrap_runtime_catalog(sym, project_root)
+        # Parsing the ~2 MB overlay on every telemetry request took ~1 s.
+        # The result only changes when the file does, so cache on its stat.
+        try:
+            st = os.stat(runtime_path)
+            stamp = (str(runtime_path), st.st_mtime_ns, st.st_size)
+        except OSError:
+            stamp = None
+        cache = getattr(self, "_persisted_closed_cache", {})
+        if stamp is not None and cache.get(sym, (None,))[0] == stamp:
+            return {k: dict(v) for k, v in cache[sym][1].items()}
         try:
             with open(runtime_path, "r") as handle:
                 catalog = json.load(handle)
@@ -2822,6 +3416,9 @@ class LiveSignalEngine:
                         ),
                     )
                 )
+        if stamp is not None:
+            cache[sym] = (stamp, {k: dict(v) for k, v in latest_by_strategy.items()})
+            self._persisted_closed_cache = cache
         return latest_by_strategy
 
     @staticmethod

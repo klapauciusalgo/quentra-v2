@@ -1,0 +1,323 @@
+"""Signal -> order execution rules, against a fake exchange (no network)."""
+import asyncio
+import time
+from datetime import datetime, timezone
+
+import pytest
+
+from execution_store import ExecutionStore
+from executor import Executor
+from hl_exchange import ExchangeError, float_to_wire, round_price, round_size, sign_l1_action, l1_typed_data, action_hash
+from wallet_store import WalletStore
+
+ADDR = "0x" + "ab" * 20
+NOW = 1_800_000_000.0
+
+
+class FakeExchange:
+    def __init__(self, mid=50_000.0, position=0.0):
+        self.mid_px = mid
+        self.pos = position
+        self.calls = []
+        self.next_oid = 100
+        self.fill_ratio = 1.0
+
+    async def position(self, user, coin):
+        return self.pos
+
+    async def update_leverage(self, key, coin, lev, is_cross=False):
+        self.calls.append(("leverage", coin, lev, is_cross))
+
+    async def mid(self, coin):
+        return self.mid_px
+
+    async def market_order(self, key, coin, is_buy, size, *, reduce_only=False, slippage=0.01, mid=None):
+        filled = round(size * self.fill_ratio, 5)
+        self.calls.append(("market", coin, is_buy, filled, reduce_only))
+        self.pos += filled if is_buy else -filled
+        self.next_oid += 1
+        return {"oid": self.next_oid, "filled": filled, "avg_px": self.mid_px, "limit_px": 0, "size": size, "status": "filled"}
+
+    async def stop_order(self, key, coin, is_buy, size, trigger_px, slippage=0.05):
+        self.next_oid += 1
+        self.calls.append(("stop", coin, is_buy, size, round(trigger_px, 2), self.next_oid))
+        return {"oid": self.next_oid, "trigger_px": round(trigger_px, 2)}
+
+    async def cancel(self, key, coin, oid):
+        self.calls.append(("cancel", coin, oid))
+
+
+def iso(ts):
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    monkeypatch.delenv("QUENTRA_EXECUTION", raising=False)
+    wallets = WalletStore(db_path=tmp_path / "w.db", key_file=tmp_path / "k.key")
+    agent_id = wallets.create_pending_agent(ADDR, "testnet", "0xAgent", "0x" + "11" * 32, 1, 1)
+    wallets.activate_agent(agent_id)
+    store = ExecutionStore(tmp_path / "w.db")
+    store.set_settings(ADDR, "testnet", trading_enabled=True, max_slippage_bps=100)
+    store.set_algo(ADDR, "testnet", "pippo-30m-alpha", "BTC", enabled=True, alloc_usd=1000, leverage=2)
+    ex = FakeExchange()
+    exe = Executor(store, wallets, lambda: "testnet", exchange_factory=lambda net: ex, clock=lambda: NOW)
+    return exe, store, ex
+
+
+def entry(entry_time="2027-01-15 10:00:00", stop=47_500.0, age=60):
+    return {"type": "NEW_SIGNAL", "asset": "BTCUSDT", "event_time": iso(NOW - age),
+            "ticket": {"strategy_id": "pippo-30m-alpha", "direction": "LONG", "entry_price": 50_000.0,
+                       "stop_loss": stop, "entry_time": entry_time}}
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def test_entry_sizes_by_budget_and_sets_percentage_stop(env):
+    exe, store, ex = env
+    ex.mid_px = 52_000.0  # venue trades above the signal price
+    run(exe.handle(entry()))
+    kinds = [c[0] for c in ex.calls]
+    assert kinds == ["leverage", "market", "stop"]
+    _, _, is_buy, size, reduce_only = ex.calls[1]
+    assert is_buy and not reduce_only and size == round(1000 * 2 / 52_000, 5)
+    # engine stop is -5% of its entry -> exchange stop -5% of the fill
+    assert ex.calls[2][4] == round(52_000 * 0.95, 2) and ex.calls[2][2] is False
+    pos = store.open_position(ADDR, "testnet", "pippo-30m-alpha", "BTC")
+    assert pos["sl_px"] == round(52_000 * 0.95, 2)
+    # the same signal again (e.g. re-broadcast) is not executed twice
+    run(exe.handle(entry()))
+    assert [c[0] for c in ex.calls].count("market") == 1
+
+
+def test_stale_disabled_and_foreign_positions_are_skipped(env):
+    exe, store, ex = env
+    run(exe.handle(entry(age=3600)))
+    assert ex.calls == [] and "too old" in store.recent_log(ADDR, "testnet")[0]["detail"]
+
+    ex.pos = -0.5  # a manual short already on BTC
+    run(exe.handle(entry(entry_time="b")))
+    assert ex.calls == [] and "did not open" in store.recent_log(ADDR, "testnet")[0]["detail"]
+
+    ex.pos = 0
+    store.set_settings(ADDR, "testnet", trading_enabled=False)
+    run(exe.handle(entry(entry_time="c")))
+    assert ex.calls == []
+
+
+def test_mainnet_needs_explicit_opt_in(env, monkeypatch):
+    exe, store, ex = env
+    exe.network = lambda: "mainnet"
+    store.set_settings(ADDR, "mainnet", trading_enabled=True)
+    store.set_algo(ADDR, "mainnet", "pippo-30m-alpha", "BTC", enabled=True, alloc_usd=1000, leverage=1)
+    run(exe.handle(entry()))
+    assert ex.calls == []
+    monkeypatch.setenv("QUENTRA_EXECUTION", "off")
+    exe.network = lambda: "testnet"
+    run(exe.handle(entry()))
+    assert ex.calls == []
+
+
+def test_stops_only_tighten_and_new_stop_goes_in_before_old_is_cancelled(env):
+    exe, store, ex = env
+    run(exe.handle(entry()))
+    old_oid = store.open_position(ADDR, "testnet", "pippo-30m-alpha", "BTC")["sl_oid"]
+    ex.calls.clear()
+    run(exe.handle({"type": "STOP_UPDATED", "asset": "BTCUSDT", "strategy_id": "pippo-30m-alpha", "new_stop_loss": 49_000.0,
+                    "event_time": iso(NOW)}))
+    assert [c[0] for c in ex.calls] == ["stop", "cancel"] and ex.calls[1][2] == old_oid
+    ex.calls.clear()
+    run(exe.handle({"type": "BREAKEVEN_LOCKED", "asset": "BTCUSDT", "strategy_id": "pippo-30m-alpha", "new_stop_loss": 48_000.0,
+                    "event_time": iso(NOW)}))
+    assert ex.calls == []  # looser -> ignored
+
+
+def test_partial_take_profit_then_exit(env):
+    exe, store, ex = env
+    run(exe.handle(entry()))
+    size = store.open_position(ADDR, "testnet", "pippo-30m-alpha", "BTC")["size"]
+    ex.calls.clear()
+    run(exe.handle({"type": "PARTIAL_TAKE_PROFIT", "asset": "BTCUSDT", "strategy_id": "pippo-30m-alpha", "partial_pct": 30,
+                    "new_stop_loss": 50_100.0, "event_time": iso(NOW)}))
+    assert ex.calls[0][0] == "market" and ex.calls[0][4] is True and ex.calls[0][3] == round(size * 0.3, 5)
+    assert ex.calls[1][0] == "stop" and ex.calls[1][3] == pytest.approx(size - round(size * 0.3, 5))
+    ex.calls.clear()
+    run(exe.handle({"type": "SIGNAL_EXIT", "asset": "BTCUSDT", "strategy_id": "pippo-30m-alpha",
+                    "trade": {"exit_reason": "Structure_Exit"}, "event_time": iso(NOW)}))
+    assert ex.calls[0][0] == "market" and ex.calls[0][4] is True and ex.calls[1][0] == "cancel"
+    assert store.open_position(ADDR, "testnet", "pippo-30m-alpha", "BTC") is None
+    assert "Structure Exit" in store.recent_log(ADDR, "testnet")[0]["detail"]
+
+
+def test_exit_after_exchange_stop_already_fired(env):
+    exe, store, ex = env
+    run(exe.handle(entry()))
+    ex.pos = 0.0  # the exchange stop closed it while we were away
+    ex.calls.clear()
+    run(exe.handle({"type": "SIGNAL_EXIT", "asset": "BTCUSDT", "strategy_id": "pippo-30m-alpha", "event_time": iso(NOW)}))
+    assert [c[0] for c in ex.calls] == ["cancel"]
+    assert store.open_position(ADDR, "testnet", "pippo-30m-alpha", "BTC") is None
+
+
+def test_unfilled_entry_records_nothing(env):
+    exe, store, ex = env
+    ex.fill_ratio = 0.0
+    run(exe.handle(entry()))
+    assert store.open_position(ADDR, "testnet", "pippo-30m-alpha", "BTC") is None
+    assert "not filled" in store.recent_log(ADDR, "testnet")[0]["detail"]
+
+
+def test_exchange_rejection_is_logged_not_raised(env):
+    exe, store, ex = env
+
+    async def boom(*a, **k):
+        raise ExchangeError("Insufficient margin")
+    ex.market_order = boom
+    run(exe.handle(entry()))
+    assert "Insufficient margin" in store.recent_log(ADDR, "testnet")[0]["detail"]
+
+
+# ----------------------------------------------------------- wire format
+def test_number_formatting_matches_hyperliquid_rules():
+    assert float_to_wire(0.0012) == "0.0012" and float_to_wire(48212.0) == "48212"
+    assert round_price(47734.56, 5, True) == 47735 and round_price(47734.56, 5, False) == 47734
+    assert round_price(1512.345, 4) == 1512.3
+    assert round_size(0.0012399, 5) == 0.00123
+
+
+def test_l1_signature_recovers_to_agent():
+    from eth_account import Account
+    from eth_account.messages import encode_typed_data
+
+    acct = Account.create()
+    action = {"type": "order", "orders": [{"a": 3, "b": True, "p": "48212", "s": "0.001", "r": False, "t": {"limit": {"tif": "Ioc"}}}], "grouping": "na"}
+    sig = sign_l1_action(acct.key.hex(), action, 1_700_000_000_000, is_mainnet=False)
+    typed = l1_typed_data(action_hash(action, None, 1_700_000_000_000), False)
+    recovered = Account.recover_message(encode_typed_data(full_message=typed), vrs=(sig["v"], int(sig["r"], 16), int(sig["s"], 16)))
+    assert recovered == acct.address
+
+
+# ------------------------------------------------------------------ API
+def test_execution_api_rules(tmp_path, monkeypatch):
+    import httpx
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    import execution_api
+    import wallet_api
+
+    wallets = WalletStore(db_path=tmp_path / "w.db", key_file=tmp_path / "k.key")
+    wallet_api.configure(wallet_store=wallets, transport=httpx.MockTransport(lambda r: httpx.Response(200, json=[])))
+    execution_api.configure(store=ExecutionStore(tmp_path / "w.db"))
+    monkeypatch.setattr(execution_api, "algo_catalog", lambda: [
+        {"strategy_id": "a", "coin": "BTC", "name": "Aurelis", "timeframe": "30m", "direction": "LONG", "experimental": False, "engine_status": "FLAT"},
+        {"strategy_id": "b", "coin": "BTC", "name": "Elaris", "timeframe": "1h", "direction": "LONG", "experimental": False, "engine_status": "FLAT"},
+        {"strategy_id": "b", "coin": "ETH", "name": "Elaris", "timeframe": "1h", "direction": "LONG", "experimental": False, "engine_status": "FLAT"},
+        {"strategy_id": "s", "coin": "BTC", "name": "Shorty", "timeframe": "1h", "direction": "SHORT", "experimental": False, "engine_status": "FLAT"},
+        {"strategy_id": "s2", "coin": "BTC", "name": "Shorty2", "timeframe": "4h", "direction": "SHORT", "experimental": False, "engine_status": "FLAT"},
+    ])
+    app = FastAPI()
+    app.include_router(execution_api.router)
+    client = TestClient(app, base_url="https://quentra.test")
+    assert client.get("/api/wallet/execution").status_code == 401
+
+    client.cookies.set("quentra_wallet", wallets.create_session(ADDR))
+    # trading cannot be switched on without an approved agent
+    assert client.put("/api/wallet/execution", json={"trading_enabled": True}).status_code == 409
+    agent_id = wallets.create_pending_agent(ADDR, "testnet", "0xAgent", "k", 1, 1)
+    wallets.activate_agent(agent_id)
+    assert client.put("/api/wallet/execution", json={"trading_enabled": True}).json()["settings"]["trading_enabled"] is True
+
+    assert client.put("/api/wallet/execution/algos", json={"strategy_id": "a", "coin": "BTC", "enabled": True, "alloc_usd": 5, "leverage": 1}).status_code == 422
+    r = client.put("/api/wallet/execution/algos", json={"strategy_id": "a", "coin": "BTC", "enabled": True, "alloc_usd": 50, "leverage": 1})
+    assert r.status_code == 422 and "at least $100" in r.json()["detail"]
+    assert client.get("/api/wallet/execution").json()["min_position_usd"] == 100
+    assert client.put("/api/wallet/execution/algos", json={"strategy_id": "a", "coin": "BTC", "enabled": True, "alloc_usd": 500, "leverage": 2}).status_code == 200
+    r = client.put("/api/wallet/execution/algos", json={"strategy_id": "b", "coin": "BTC", "enabled": True, "alloc_usd": 500, "leverage": 2})
+    assert r.status_code == 409 and "Aurelis already trades BTC long" in r.json()["detail"]
+    # one long + one short per coin
+    assert client.put("/api/wallet/execution/algos", json={"strategy_id": "s", "coin": "BTC", "enabled": True, "alloc_usd": 100, "leverage": 1}).status_code == 200
+    r = client.put("/api/wallet/execution/algos", json={"strategy_id": "s2", "coin": "BTC", "enabled": True, "alloc_usd": 100, "leverage": 1})
+    assert r.status_code == 409 and "Shorty already trades BTC short" in r.json()["detail"]
+    snap = client.put("/api/wallet/execution/algos", json={"strategy_id": "b", "coin": "ETH", "enabled": True, "alloc_usd": 300, "leverage": 3}).json()
+    enabled = {(a["strategy_id"], a["coin"]) for a in snap["algos"] if a["enabled"]}
+    assert enabled == {("a", "BTC"), ("s", "BTC"), ("b", "ETH")}
+    assert client.put("/api/wallet/execution/algos", json={"strategy_id": "a", "coin": "BTC", "enabled": True, "alloc_usd": 500, "leverage": 11}).status_code == 422
+    assert client.put("/api/wallet/execution", json={"max_slippage_bps": 5}).status_code == 422
+    execution_api.configure()
+
+
+def test_reconcile_closes_positions_whose_algo_went_flat(env):
+    exe, store, ex = env
+    run(exe.handle(entry()))
+    exe._clock = lambda: time.time() + 3600  # well past the settle window
+    ex.calls.clear()
+    assert run(exe.reconcile(lambda sid, coin: ("OPEN", "LONG"))) == 0 and ex.calls == []
+    assert run(exe.reconcile(lambda sid, coin: None)) == 0
+    assert run(exe.reconcile(lambda sid, coin: ("FLAT", "LONG"))) == 1
+    assert ex.calls[0][0] == "market" and ex.calls[0][4] is True
+    assert store.open_position(ADDR, "testnet", "pippo-30m-alpha", "BTC") is None
+    assert "Reconciled" in store.recent_log(ADDR, "testnet")[0]["detail"]
+
+
+def short_entry(entry_time="s1"):
+    return {"type": "NEW_SIGNAL", "asset": "BTCUSDT", "event_time": iso(NOW - 60),
+            "ticket": {"strategy_id": "pippo-30m-alpha-short", "direction": "SHORT", "entry_price": 50_000.0,
+                       "stop_loss": 52_500.0, "entry_time": entry_time}}
+
+
+def test_long_and_short_algo_share_a_coin_one_position_at_a_time(env):
+    exe, store, ex = env
+    store.set_algo(ADDR, "testnet", "pippo-30m-alpha-short", "BTC", enabled=True, alloc_usd=500, leverage=1)
+    run(exe.handle(entry()))  # long algo opens
+    ex.calls.clear()
+    run(exe.handle(short_entry()))  # short algo must not net against it
+    assert ex.calls == []
+    assert "long algo already holds BTC" in store.recent_log(ADDR, "testnet")[0]["detail"]
+    assert store.open_position(ADDR, "testnet", "pippo-30m-alpha-short", "BTC") is None
+
+    # the long gets stopped out on the exchange, then the short algo enters
+    ex.pos = 0.0
+    run(exe.handle(short_entry("s2")))
+    short = store.open_position(ADDR, "testnet", "pippo-30m-alpha-short", "BTC")
+    assert short and short["side"] == "SHORT" and ex.pos < 0
+    # the long algo's late exit must not touch the short position
+    ex.calls.clear()
+    run(exe.handle({"type": "SIGNAL_EXIT", "asset": "BTCUSDT", "strategy_id": "pippo-30m-alpha", "event_time": iso(NOW - 30),
+                    "trade": {"exit_reason": "TP"}}))
+    assert [c[0] for c in ex.calls] == ["cancel"]  # only the old stop is cleaned up
+    assert store.open_position(ADDR, "testnet", "pippo-30m-alpha", "BTC") is None
+    assert store.open_position(ADDR, "testnet", "pippo-30m-alpha-short", "BTC") is not None
+
+
+def partial(pct, new_stop=0.0):
+    return {"type": "PARTIAL_TAKE_PROFIT", "asset": "BTCUSDT", "strategy_id": "pippo-30m-alpha", "event_time": iso(NOW - 30),
+            "partial_pct": pct, "new_stop_loss": new_stop}
+
+
+def test_partial_below_venue_minimum_is_skipped_and_stop_still_moves(env):
+    exe, store, ex = env
+    store.set_algo(ADDR, "testnet", "pippo-30m-alpha", "BTC", enabled=True, alloc_usd=20, leverage=1)  # legacy tiny row
+    run(exe.handle(entry()))
+    assert "at least $100" in store.recent_log(ADDR, "testnet")[0]["detail"] and ex.calls == []
+
+    store.set_algo(ADDR, "testnet", "pippo-30m-alpha", "BTC", enabled=True, alloc_usd=100, leverage=1)
+    run(exe.handle(entry(entry_time="t2")))  # 0.002 BTC = $100
+    ex.calls.clear()
+    run(exe.handle(partial(5, new_stop=49_000.0)))  # 5% = $5 < $10
+    assert [c[0] for c in ex.calls] == ["stop", "cancel"]  # no market order, stop tightened
+    assert "below Hyperliquid's $10" in store.recent_log(ADDR, "testnet")[1]["detail"]
+    assert store.open_position(ADDR, "testnet", "pippo-30m-alpha", "BTC")["size"] == 0.002
+
+
+def test_partial_leaving_a_dust_remainder_closes_in_full(env):
+    exe, store, ex = env
+    store.set_algo(ADDR, "testnet", "pippo-30m-alpha", "BTC", enabled=True, alloc_usd=100, leverage=1)
+    run(exe.handle(entry()))  # $100
+    ex.calls.clear()
+    run(exe.handle(partial(95)))  # remainder $5 would be stranded
+    market = [c for c in ex.calls if c[0] == "market"]
+    assert len(market) == 1 and market[0][3] == 0.002 and market[0][4] is True
+    assert store.open_position(ADDR, "testnet", "pippo-30m-alpha", "BTC") is None
+    assert "closed in full" in store.recent_log(ADDR, "testnet")[0]["detail"]

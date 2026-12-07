@@ -1,139 +1,139 @@
 import { formatUtcPlus7EventTime, toUtcDate } from './chartTime.js';
 
-export function getNotificationEventTime(notification, fallbackTime = Date.now()) {
-  return notification.event_time
-    ?? notification.entry_time
-    ?? notification.exit_time
-    ?? notification.candle_time
-    ?? notification.timestamp
-    ?? fallbackTime;
+// Algo activity notifications.
+//
+// The backend /api/signals/feed is the source of truth: it lists which algos
+// are active right now and every activation/deactivation from the trade
+// ledger. Live WebSocket events are shown immediately and share the same
+// event_key, so the next feed refresh replaces them instead of duplicating.
+
+const TIMEFRAME_SECONDS = { '30m': 1800, '1h': 3600, '4h': 14400, '1d': 86400, '1w': 604800 };
+export const MAX_SIGNAL_EVENTS = 30;
+
+function pad(value) {
+  return String(value).padStart(2, '0');
 }
 
-export function sortNotificationsNewestFirst(notifications) {
-  return (Array.isArray(notifications) ? notifications : [])
-    .map((notification, index) => ({
-      notification,
-      index,
-      timestamp: toUtcDate(getNotificationEventTime(notification, 0))?.getTime() || 0,
-    }))
-    .sort((left, right) => right.timestamp - left.timestamp || left.index - right.index)
-    .map(({ notification }) => notification);
+/** Candle-open label ("2026-10-26 00:00:00") in canonical UTC form. */
+export function canonicalLabel(label) {
+  const date = toUtcDate(label);
+  if (!date) return String(label ?? '');
+  return `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())} `
+    + `${pad(date.getUTCHours())}:${pad(date.getUTCMinutes())}:${pad(date.getUTCSeconds())}`;
 }
 
-export function getClosedTradeEventKey(asset, strategyId, trade) {
-  return [
-    'SIGNAL_EXIT',
-    asset || 'BTCUSDT',
-    strategyId || trade?.strategy_id || '',
-    trade?.trade_no ?? '',
-    trade?.exit_time ?? '',
-    trade?.exit_price ?? '',
-  ].join(':');
+/** Same identity as backend signal_feed.event_key. */
+export function signalEventKey(kind, asset, strategyId, entryLabel) {
+  return `${kind}:${asset || 'BTCUSDT'}:${strategyId || ''}:${canonicalLabel(entryLabel)}`;
 }
 
-function compareClosedTrades(left, right) {
-  if (!left) return right;
-  if (!right) return left;
-  const leftNo = Number(left.trade_no);
-  const rightNo = Number(right.trade_no);
-  if (Number.isFinite(leftNo) && Number.isFinite(rightNo) && leftNo !== rightNo) {
-    return rightNo > leftNo ? right : left;
-  }
-  const leftTime = toUtcDate(left.exit_time)?.getTime() || 0;
-  const rightTime = toUtcDate(right.exit_time)?.getTime() || 0;
-  return rightTime >= leftTime ? right : left;
+/** Candle-open label + timeframe -> ISO time at which the algo acted. */
+export function candleCloseIso(label, timeframe) {
+  const date = toUtcDate(label);
+  if (!date) return null;
+  const seconds = TIMEFRAME_SECONDS[String(timeframe || '').toLowerCase()] || 0;
+  return new Date(date.getTime() + seconds * 1000).toISOString().replace('.000Z', 'Z');
 }
 
-export function getLatestClosedTrade(strategy) {
-  let latest = strategy?.last_closed_trade || null;
-  for (const trade of Array.isArray(strategy?.trades) ? strategy.trades : []) {
-    if (['CLOSED', 'EXITED', 'FLAT'].includes(String(trade?.status || '').toUpperCase())) {
-      latest = compareClosedTrades(latest, trade);
-    }
-  }
-  return latest;
-}
+/**
+ * Convert a backend WebSocket message into a notification event, or null when
+ * it is not an algo lifecycle event (tickers, klines, simulated demo tickets).
+ */
+export function eventFromWsMessage(msg) {
+  if (!msg || typeof msg !== 'object' || msg.simulated) return null;
+  const asset = msg.asset || msg.ticket?.asset || msg.trade?.asset || 'BTCUSDT';
 
-export function buildHistoricalTradeNotifications(asset, strategy) {
-  const trade = getLatestClosedTrade(strategy);
-  const strategyId = strategy?.strategy_id || strategy?.id;
-  if (!strategyId || !trade) return [];
-
-  const direction = String(trade.side || trade.type || strategy.direction || 'LONG').toUpperCase();
-  const action = direction === 'SHORT' ? 'SELL' : 'BUY';
-  const events = [];
-  if (trade.entry_time && trade.entry_price !== undefined && trade.entry_price !== null) {
-    events.push({
-      type: 'NEW_SIGNAL',
-      title: `${action} ENTRY: ${strategy.name || strategyId}`,
-      strategy: strategy.name || strategyId,
-      strategy_id: strategyId,
+  if (msg.type === 'NEW_SIGNAL' && msg.ticket?.strategy_id) {
+    const ticket = msg.ticket;
+    const direction = String(ticket.direction || 'LONG').toUpperCase();
+    const timeframe = ticket.timeframe || msg.timeframe;
+    return {
+      type: 'ALGO_ACTIVATED',
+      event_key: signalEventKey('ENTRY', asset, ticket.strategy_id, ticket.entry_time || msg.candle_time),
+      event_time: msg.event_time || candleCloseIso(ticket.entry_time || msg.candle_time, timeframe),
+      asset,
+      strategy_id: ticket.strategy_id,
+      strategy_name: ticket.strategy_name || ticket.strategy_id,
+      timeframe,
       direction,
-      price: trade.entry_price,
-      entry_time: trade.entry_time,
-      event_time: trade.entry_time,
-      event_key: `NEW_SIGNAL:${asset || 'BTCUSDT'}:${strategyId}:${trade.trade_no ?? trade.entry_time ?? trade.entry_price}`,
-      historical: true,
-      action,
-    });
+      action: direction === 'SHORT' ? 'SELL' : 'BUY',
+      price: ticket.entry_price,
+      live: true,
+    };
   }
-  if (trade.exit_time && trade.exit_price !== undefined && trade.exit_price !== null) {
-    events.push({
-      type: 'SIGNAL_EXIT',
-      title: `POSITION CLOSED: ${strategy.name || strategyId}`,
-      strategy: strategy.name || strategyId,
+
+  if ((msg.type === 'SIGNAL_EXIT' || msg.type === 'POSITION_CLOSED') && msg.trade) {
+    const trade = msg.trade;
+    const strategyId = msg.strategy_id || trade.strategy_id;
+    if (!strategyId) return null;
+    const direction = String(trade.side || trade.type || 'LONG').toUpperCase();
+    return {
+      type: 'ALGO_DEACTIVATED',
+      event_key: signalEventKey('EXIT', asset, strategyId, trade.entry_time),
+      event_time: msg.event_time || candleCloseIso(trade.exit_time, msg.timeframe),
+      asset,
       strategy_id: strategyId,
-      reason: trade.reason || trade.exit_reason || 'Market Exit',
-      pnl: trade.net_return_pct !== undefined
-        ? `${trade.net_return_pct > 0 ? '+' : ''}${trade.net_return_pct}%`
-        : '',
+      strategy_name: msg.strategy_name || trade.strategy_name || strategyId,
+      timeframe: msg.timeframe,
+      direction,
+      action: direction === 'SHORT' ? 'SELL' : 'BUY',
       price: trade.exit_price,
-      exit_time: trade.exit_time,
-      event_time: trade.exit_time,
-      event_key: getClosedTradeEventKey(asset, strategyId, trade),
-      historical: true,
-      trade,
-    });
+      pnl_pct: trade.net_return_pct,
+      reason: trade.reason || trade.exit_reason,
+      live: true,
+    };
   }
-  return events;
+
+  if ((msg.type === 'BREAKEVEN_LOCKED' || msg.type === 'PARTIAL_TAKE_PROFIT') && msg.strategy_id) {
+    const eventTime = msg.event_time || msg.timestamp;
+    return {
+      type: msg.type,
+      event_key: `${msg.type}:${asset}:${msg.strategy_id}:${eventTime}`,
+      event_time: eventTime,
+      asset,
+      strategy_id: msg.strategy_id,
+      strategy_name: msg.strategy_name || msg.strategy_id,
+      timeframe: msg.timeframe,
+      price: msg.price,
+      new_stop_loss: msg.new_stop_loss,
+      partial_pct: msg.partial_pct,
+      live: true,
+    };
+  }
+  return null;
 }
 
-export function reconcileClosedTrades(asset, strategies, seenKeys, seenTradeNumbers) {
-  const events = [];
-  for (const strategy of Array.isArray(strategies) ? strategies : []) {
-    const strategyId = strategy?.strategy_id;
-    const closed = strategy?.last_closed_trade;
-    if (!strategyId || !closed) continue;
-
-    const stateKey = `${asset || 'BTCUSDT'}:${strategyId}`;
-    const eventKey = getClosedTradeEventKey(asset, strategyId, closed);
-    const previousKey = seenKeys.get(stateKey);
-    const tradeNo = closed.trade_no !== undefined && closed.trade_no !== null
-      ? String(closed.trade_no)
-      : '';
-    const previousTradeNo = seenTradeNumbers?.get(stateKey);
-    const sameTrade = tradeNo && previousTradeNo === tradeNo;
-    if ((previousKey || previousTradeNo) && previousKey !== eventKey && !sameTrade) {
-      events.push({
-        strategy_id: strategyId,
-        strategy_name: strategy.name || '',
-        trade: closed,
-        event_key: eventKey,
-      });
-    }
-    seenKeys.set(stateKey, eventKey);
-    if (seenTradeNumbers && tradeNo) seenTradeNumbers.set(stateKey, tradeNo);
-  }
-  return events;
+function eventTimestamp(event) {
+  return toUtcDate(event?.event_time)?.getTime() || 0;
 }
 
-export function normalizeNotification(notification, fallbackTime = Date.now()) {
-  const eventTime = getNotificationEventTime(notification, fallbackTime);
-  const formattedTime = formatUtcPlus7EventTime(eventTime);
+/** Feed events win over live copies with the same key; newest first. */
+export function mergeSignalEvents(feedEvents = [], liveEvents = [], limit = MAX_SIGNAL_EVENTS) {
+  const byKey = new Map();
+  for (const event of liveEvents || []) {
+    if (event?.event_key) byKey.set(event.event_key, event);
+  }
+  for (const event of feedEvents || []) {
+    if (event?.event_key) byKey.set(event.event_key, event);
+  }
+  return [...byKey.values()]
+    .sort((left, right) => eventTimestamp(right) - eventTimestamp(left))
+    .slice(0, limit);
+}
 
-  return {
-    ...notification,
-    event_time: eventTime,
-    timestamp: formattedTime || formatUtcPlus7EventTime(fallbackTime),
-  };
+/** Drop live-only events once the feed has caught up past them. */
+export function pruneLiveEvents(liveEvents = [], feedEvents = []) {
+  const feedKeys = new Set((feedEvents || []).map((event) => event.event_key));
+  return (liveEvents || []).filter((event) => !feedKeys.has(event.event_key));
+}
+
+export function countUnreadEvents(events = [], lastSeenIso = null) {
+  const lastSeen = toUtcDate(lastSeenIso)?.getTime() || 0;
+  return (events || []).filter((event) => eventTimestamp(event) > lastSeen).length;
+}
+
+/** "02 Nov 2026, 07:00 WIB" */
+export function formatEventTime(eventTime) {
+  const formatted = formatUtcPlus7EventTime(eventTime);
+  return formatted ? `${formatted.slice(0, -3)} WIB` : '';
 }

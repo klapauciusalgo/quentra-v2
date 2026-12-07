@@ -21,15 +21,15 @@ test('live refresh callbacks bind requests to the current auth boundary', () => 
   assert.doesNotMatch(source, /const requestAuthBoundary = authBoundaryKey;/);
 });
 
-test('auth boundary changes purge the previous notification storage owner', () => {
-  assert.match(source, /const previousNotificationStorageKey = notificationsOwnerRef\.current;/);
-  assert.match(source, /removeItem\(previousNotificationStorageKey\)/);
+test('auth boundary changes drop the previous identity algo activity', () => {
+  assert.match(source, /signalFeedRequestRef\.current \+= 1;\n\s*knownSignalKeysRef\.current = null;\n\s*setSignalFeed\(EMPTY_SIGNAL_FEED\);\n\s*setLiveSignalEvents\(\[\]\);/);
+  // Only read/clear timestamps are persisted, never notification contents.
+  assert.doesNotMatch(source, /localStorage\.setItem\([^)]*JSON\.stringify/);
 });
 
-test('authoritative live refresh also reconciles floor and purges notifications after downgrade', () => {
+test('authoritative live refresh reconciles floor and a downgrade empties algo activity', () => {
   assert.match(source, /fetch\(`\$\{API_BASE\}\/api\/floor`, \{ headers: authHeaders \}\)/);
-  assert.match(source, /if \(!hasProTelemetry\) \{/);
-  assert.match(source, /removeItem\(notificationStorageKey\)/);
+  assert.match(source, /response\.status === 401 \|\| response\.status === 403\) \{\n\s*setSignalFeed\(EMPTY_SIGNAL_FEED\);\n\s*setLiveSignalEvents\(\[\]\);/);
 });
 
 test('simulation failures do not fabricate proprietary execution signals', () => {
@@ -38,22 +38,10 @@ test('simulation failures do not fabricate proprietary execution signals', () =>
   assert.doesNotMatch(source, /take_profit: Math\.round\(ticker\.price \* \(isLong \? 1\.75 : 0\.88\)\)/);
 });
 
-test('session restore refreshes cached Supabase entitlement metadata', () => {
-  assert.match(authSource, /supabase\.auth\.refreshSession\(\)/);
-  assert.match(authSource, /resolvedSession = refreshedSession/);
-  assert.match(authSource, /resolvedSession = currentSession/);
-});
-
-test('auth listener is registered before async session restoration', () => {
-  const listenerIndex = authSource.indexOf('supabase.auth.onAuthStateChange');
-  const getSessionIndex = authSource.indexOf('supabase.auth.getSession');
-  assert.ok(listenerIndex >= 0 && getSessionIndex >= 0);
-  assert.ok(listenerIndex < getSessionIndex);
-});
-
-test('auth listener is unsubscribed on provider unmount', () => {
-  assert.match(authSource, /authSubscription\?\.unsubscribe\(\)/);
-  assert.match(authSource, /return \(\) => \{[\s\S]*authSubscription\?\.unsubscribe\(\);/);
+test('auth has no external identity provider; only local admin mode signs in', () => {
+  assert.doesNotMatch(authSource, /supabase/i);
+  assert.match(authSource, /VITE_LOCAL_ADMIN === 'true'/);
+  assert.match(authSource, /isAuthenticated: Boolean\(user\)/);
 });
 
 test('free trade logs retain safe rows while protecting execution prices', () => {

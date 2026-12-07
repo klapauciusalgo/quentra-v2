@@ -13,19 +13,22 @@ import os
 import json
 import asyncio
 import logging
+import re
 import time
+from datetime import datetime
 from contextlib import asynccontextmanager
 from typing import Any, Optional
 
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect, Query, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, FileResponse
+from fastapi.responses import JSONResponse, FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from binance_ws import binance_manager
 from pixel_floor import floor_engine
 from catalog_storage import effective_catalog_path
 from strategy_branding import apply_catalog_branding, apply_strategy_branding
+from trade_excursion import load_candles, strategy_excursions
 from entitlements import (
     has_pro_access,
     redact_floor_state,
@@ -65,6 +68,8 @@ KLINE_INTERVAL_MS = {
     "1d": 86_400_000,
     "1w": 604_800_000,
 }
+# 1970-01-05 (the first Monday after the epoch) in milliseconds.
+WEEKLY_OPEN_OFFSET_MS = 345_600_000
 
 
 def _backfill_trailing_klines(
@@ -92,8 +97,16 @@ def _backfill_trailing_klines(
     work = work.sort_values("timestamp").drop_duplicates("timestamp", keep="last").reset_index(drop=True)
 
     checked_at_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
-    latest_closed_start = ((checked_at_ms // interval_ms) - 1) * interval_ms
-    cursor = int(work["timestamp"].iloc[-1]) + interval_ms
+    # Binance weekly candles open on Monday 00:00 UTC, while the Unix epoch
+    # started on a Thursday. Align the bucket so a week closed on Sunday is
+    # not treated as still forming until the following Thursday.
+    bucket_offset_ms = WEEKLY_OPEN_OFFSET_MS if timeframe.lower() == "1w" else 0
+    latest_closed_start = (
+        ((checked_at_ms - bucket_offset_ms) // interval_ms) - 1
+    ) * interval_ms + bucket_offset_ms
+    # Re-fetch the last stored bar as well: a file written while that candle
+    # was still forming holds partial OHLCV that must be replaced.
+    cursor = int(work["timestamp"].iloc[-1])
     if cursor > latest_closed_start:
         return work
 
@@ -130,7 +143,7 @@ def _backfill_trailing_klines(
     merged["timestamp"] = pd.to_numeric(merged["timestamp"], errors="coerce")
     merged = merged.dropna(subset=["timestamp"]).copy()
     merged["timestamp"] = merged["timestamp"].astype("int64")
-    merged = merged.sort_values("timestamp").drop_duplicates("timestamp", keep="last").reset_index(drop=True)
+    merged = merged.sort_values("timestamp", kind="stable").drop_duplicates("timestamp", keep="last").reset_index(drop=True)
     merged["time"] = (merged["timestamp"] // 1000).astype("int64")
     if "datetime" not in merged.columns:
         merged["datetime"] = pd.to_datetime(merged["timestamp"], unit="ms", utc=True).dt.strftime("%Y-%m-%d %H:%M:%S")
@@ -219,81 +232,15 @@ def load_data_into_memory():
         KLINES_CACHE[tf] = c_list
     logger.info(f"Synchronized live klines cache for timeframes: {list(KLINES_CACHE.keys())}")
 
-    # 3. Load strategy catalog (load local strategies.json with full rich data & markers, enrich with Supabase)
+    # 3. Load strategy catalog (local strategies.json with trades & markers)
     strat_path = str(effective_catalog_path("BTCUSDT"))
     local_catalog = []
     if os.path.exists(strat_path):
         with open(strat_path, "r") as f:
             local_catalog = apply_catalog_branding(json.load(f))
-
-    try:
-        from supabase_client import fetch_strategies_from_db
-        sb_strategies = fetch_strategies_from_db()
-        if sb_strategies and len(sb_strategies) > 0:
-            local_map = {s["id"]: s for s in local_catalog}
-            merged = []
-            for sb_s in sb_strategies:
-                sid = sb_s["id"]
-                base_s = local_map.get(sid, {})
-                combined = apply_strategy_branding({**base_s, **sb_s})
-                
-                # Ensure rich metadata is preserved from base
-                for field in ["markers", "logic_summary", "badge", "archetype", "recommended_for", "yearly_stats", "parameters"]:
-                    if not combined.get(field) and base_s.get(field):
-                        combined[field] = base_s[field]
-
-                # Ensure metrics dict is fully populated with authoritative base calculations
-                base_metrics = base_s.get("metrics") or {}
-                m = combined.get("metrics") or {}
-                combined["metrics"] = {
-                    "total_return_pct": base_metrics.get("total_return_pct") if base_metrics.get("total_return_pct") is not None else (m.get("total_return_pct") or combined.get("total_return_pct", 0)),
-                    "win_rate_pct": base_metrics.get("win_rate_pct") if base_metrics.get("win_rate_pct") is not None else (m.get("win_rate_pct") or combined.get("win_rate_pct", 0)),
-                    "profit_factor": base_metrics.get("profit_factor") if base_metrics.get("profit_factor") is not None else (m.get("profit_factor") or combined.get("profit_factor", 1.0)),
-                    "max_drawdown_pct": base_metrics.get("max_drawdown_pct") if base_metrics.get("max_drawdown_pct") is not None else (m.get("max_drawdown_pct") or combined.get("max_drawdown_pct", 0)),
-                    "total_trades": base_metrics.get("total_trades") if base_metrics.get("total_trades") is not None else (m.get("total_trades") or combined.get("trades_count", len(combined.get("trades", [])))),
-                    "cagr_pct": base_metrics.get("cagr_pct", 0),
-                    "calmar_ratio": base_metrics.get("calmar_ratio", 1.0),
-                    "win_trades": base_metrics.get("win_trades", 0),
-                    "loss_trades": base_metrics.get("loss_trades", 0),
-                    "avg_win_pct": base_metrics.get("avg_win_pct", 0),
-                    "avg_loss_pct": base_metrics.get("avg_loss_pct", 0),
-                    "best_trade_pct": base_metrics.get("best_trade_pct", 0),
-                    "worst_trade_pct": base_metrics.get("worst_trade_pct", 0),
-                }
-                combined["yearly_stats"] = base_s.get("yearly_stats", [])
-                combined["total_return_pct"] = combined["metrics"]["total_return_pct"]
-                combined["win_rate_pct"] = combined["metrics"]["win_rate_pct"]
-                combined["profit_factor"] = combined["metrics"]["profit_factor"]
-                # Deduplicate trades by trade_no (union base local trades + Supabase trades)
-                unique_trades = {}
-                raw_trades = (base_s.get("trades") or []) + (combined.get("trades") or [])
-                for tr in raw_trades:
-                    t_no = tr.get("trade_no")
-                    if tr.get("status") in ["RUNNING", "OPEN (RUNNING)"] or tr.get("exit_time") in [None, "RUNNING"]:
-                        tr["status"] = "OPEN"
-                        if not tr.get("exit_time"):
-                            tr["exit_time"] = "RUNNING"
-                    if t_no not in unique_trades:
-                        unique_trades[t_no] = tr
-                combined["trades"] = sorted(unique_trades.values(), key=lambda x: x.get("trade_no", 0))
-
-                merged.append(combined)
-
-            seen_ids = {s["id"] for s in merged}
-            for loc_s in local_catalog:
-                if loc_s["id"] not in seen_ids:
-                    merged.append(apply_strategy_branding(loc_s))
-
-            STRATEGIES_CATALOG = merged
-            STRATEGIES_MAP = {s["id"]: s for s in STRATEGIES_CATALOG}
-            logger.info(f"Loaded {len(STRATEGIES_CATALOG)} strategies (enriched with Supabase and markers preserved)!")
-        else:
-            raise ValueError("No strategies in Supabase or Supabase not connected")
-    except Exception as e:
-        logger.info(f"Using local strategies.json cache: {e}")
-        STRATEGIES_CATALOG = local_catalog
-        STRATEGIES_MAP = {s["id"]: s for s in STRATEGIES_CATALOG}
-        logger.info(f"Loaded {len(STRATEGIES_CATALOG)} strategies from local cache")
+    STRATEGIES_CATALOG = local_catalog
+    STRATEGIES_MAP = {s["id"]: s for s in STRATEGIES_CATALOG}
+    logger.info(f"Loaded {len(STRATEGIES_CATALOG)} strategies from local catalog")
 
     # 4. Load ETH Datasets (Parquets, Klines Cache, Strategy Catalog)
     for tf in ["30m", "1h", "4h", "1d", "1w"]:
@@ -368,7 +315,7 @@ def load_data_into_memory():
     # 5. Warm up autonomous live signal engine for BTC and ETH
     try:
         from live_signal_engine import live_signal_engine
-        live_signal_engine.initialize_with_parquets(PARQUET_DFS, symbol="BTCUSDT")
+        live_signal_engine.initialize_with_catch_up(PARQUET_DFS, symbol="BTCUSDT")
         reload_local_catalog("BTCUSDT")
         if live_signal_engine.last_price > 0:
             binance_manager.ticker_data["price"] = live_signal_engine.last_price
@@ -376,7 +323,7 @@ def load_data_into_memory():
             binance_manager.ticker_data_map["BTCUSDT"]["price"] = live_signal_engine.last_price
             binance_manager.ticker_data_map["BTCUSDT"]["status"] = "READY"
 
-        live_signal_engine.initialize_with_parquets(PARQUET_DFS_ETH, symbol="ETHUSDT")
+        live_signal_engine.initialize_with_catch_up(PARQUET_DFS_ETH, symbol="ETHUSDT")
         reload_local_catalog("ETHUSDT")
         if live_signal_engine.last_price_eth > 0:
             binance_manager.ticker_data_map["ETHUSDT"]["price"] = live_signal_engine.last_price_eth
@@ -452,6 +399,29 @@ async def lifespan(app: FastAPI):
     load_data_into_memory()
     
     # Start Binance WebSocket background tasks
+    # Live algo signals -> Hyperliquid orders for wallets that switched automation on.
+    from execution_api import executor as _executor
+    binance_manager.listeners.append(_executor().submit)
+
+    async def _reconcile_loop():
+        from executor import COINS
+        from live_signal_engine import live_signal_engine as _engine
+        symbols = {coin: sym for sym, coin in COINS.items()}
+
+        def status(strategy_id, coin):
+            model = _engine.get_model(strategy_id, symbols.get(coin, "BTCUSDT"))
+            return (model.position_status, model.direction) if model else None
+
+        await asyncio.sleep(120)  # let catch-up finish first
+        while True:
+            try:
+                if getattr(_engine, "is_initialized", False):
+                    await _executor().reconcile(status)
+            except Exception as exc:
+                logger.error(f"Execution reconcile failed: {exc}")
+            await asyncio.sleep(300)
+
+    reconcile_task = asyncio.create_task(_reconcile_loop())
     ticker_task = asyncio.create_task(binance_manager.start_ticker_stream())
     kline_task = asyncio.create_task(binance_manager.start_kline_stream())
     
@@ -461,9 +431,21 @@ async def lifespan(app: FastAPI):
     logger.info("Shutting down Binance WebSocket tasks...")
     ticker_task.cancel()
     kline_task.cancel()
+    reconcile_task.cancel()
     await asyncio.gather(ticker_task, kline_task, return_exceptions=True)
 
 app = FastAPI(title="Quentra API", version="1.0.0", lifespan=lifespan)
+# Strategy catalogs carry full trade logs (~2 MB JSON); gzip cuts them ~10x.
+from fastapi.middleware.gzip import GZipMiddleware
+app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+# Wallet sign-in + Hyperliquid agent approval (local SQLite, no Supabase).
+from wallet_api import router as wallet_router
+app.include_router(wallet_router)
+from execution_api import router as execution_router
+app.include_router(execution_router)
+from position_api import router as position_router
+app.include_router(position_router)
 
 # Enable CORS for frontend Vite development & production
 app.add_middleware(
@@ -836,34 +818,26 @@ def enrich_strategy_with_live(s: dict, symbol: str = "BTCUSDT") -> dict:
         s_copy["metrics"]["total_trades"] = s_copy["trades_count"]
     return s_copy
 
-def _request_bearer_token(request: Request) -> str | None:
-    authorization = request.headers.get("authorization", "")
-    scheme, _, token = authorization.partition(" ")
-    if scheme.lower() != "bearer" or not token:
-        return None
-    return token.strip() or None
+LOCAL_ADMIN_MODE = os.environ.get("QUENTRA_LOCAL_ADMIN") == "1"
+LOCAL_ADMIN_USER = {
+    "id": "local-admin",
+    "email": "admin@localhost",
+    "subscription_status": "active",
+    "app_metadata": {"plan": "pro", "role": "admin", "subscription_status": "active"},
+}
+if LOCAL_ADMIN_MODE:
+    logger.warning("QUENTRA_LOCAL_ADMIN=1: auth disabled, every request is treated as an active Pro admin")
 
 
 async def request_verified_user(request: Request) -> Any | None:
-    """Return the Supabase user for a valid bearer token, or None."""
-    token = _request_bearer_token(request)
-    if not token:
-        return None
+    """Return the signed-in user, or None.
 
-    try:
-        from supabase_client import get_supabase
-
-        client = get_supabase()
-        if not client:
-            return None
-        response = client.auth.get_user(token)
-        user = getattr(response, "user", None)
-        if user is None and isinstance(response, dict):
-            user = response.get("user")
-        return user
-    except Exception as exc:
-        logger.debug("Supabase user verification failed closed: %s", exc)
-        return None
+    Only the local admin mode signs users in for now; without it every request
+    is anonymous (free tier). Fails closed.
+    """
+    if LOCAL_ADMIN_MODE:
+        return LOCAL_ADMIN_USER
+    return None
 
 
 async def request_has_authenticated_user(request: Request) -> bool:
@@ -871,7 +845,7 @@ async def request_has_authenticated_user(request: Request) -> bool:
 
 
 async def request_has_pro_access(request: Request) -> bool:
-    """Resolve entitlement from a verified Supabase access token; fail closed."""
+    """Resolve entitlement for the signed-in user; fail closed."""
     user = await request_verified_user(request)
     return has_pro_access(user)
 
@@ -881,7 +855,20 @@ async def list_strategies(request: Request, symbol: str = Query(default="BTCUSDT
     sym = symbol.upper()
     is_pro = await request_has_pro_access(request)
     target_catalog = STRATEGIES_CATALOG_ETH if sym == "ETHUSDT" else STRATEGIES_CATALOG
+    # Building and serialising the full catalog (~2 MB with trade logs) takes
+    # seconds; doing it on the event loop stalled the radar, feed and
+    # WebSocket for every other client. Run it in a worker thread.
+    body = await asyncio.to_thread(_strategy_list_json, target_catalog, sym, is_pro)
+    return Response(content=body, media_type="application/json")
 
+
+def _json_default(value):
+    if hasattr(value, "item"):
+        return value.item()
+    return str(value)
+
+
+def _strategy_list_json(target_catalog, sym: str, is_pro: bool) -> bytes:
     summaries = []
     for s in target_catalog:
         enriched = enrich_strategy_with_live(s, symbol=sym)
@@ -907,10 +894,11 @@ async def list_strategies(request: Request, symbol: str = Query(default="BTCUSDT
             "markers": enriched.get("markers", []),
             "trades": enriched.get("trades", []),
             "has_active_signal": enriched.get("has_active_signal", False),
-            "active_ticket": enriched.get("active_ticket", None)
+            "active_ticket": enriched.get("active_ticket", None),
+            "experimental": bool(enriched.get("experimental", False)),
         }
         summaries.append(redact_strategy_payload(summary, is_pro=is_pro))
-    return summaries
+    return json.dumps(summaries, allow_nan=False, default=_json_default, separators=(",", ":")).encode()
 
 @app.get("/api/strategies/{strategy_id}")
 async def get_strategy_detail(
@@ -926,11 +914,53 @@ async def get_strategy_detail(
     is_pro = await request_has_pro_access(request)
     return redact_strategy_payload(strategy, is_pro=is_pro)
 
+_EXCURSION_CACHE: dict = {}
+_EXCURSION_CANDLES: dict = {}
+
+
+def _excursion_candles(sym: str):
+    path = os.path.join(DATA_DIR, f"{sym}_30m.parquet")
+    mtime = os.path.getmtime(path)
+    cached = _EXCURSION_CANDLES.get(sym)
+    if not cached or cached[0] != mtime:
+        cached = (mtime, load_candles(path))
+        _EXCURSION_CANDLES[sym] = cached
+    return cached
+
+
+def _strategy_excursions(strategy: dict, sym: str) -> dict:
+    mtime, candles = _excursion_candles(sym)
+    closed = [t for t in strategy.get("trades") or [] if str(t.get("status", "")).upper() == "CLOSED"]
+    key = (sym, strategy["id"], mtime, len(closed), str(closed[-1].get("exit_time")) if closed else "")
+    if key not in _EXCURSION_CACHE:
+        _EXCURSION_CACHE[key] = strategy_excursions(closed, strategy.get("timeframe"), candles)
+    return _EXCURSION_CACHE[key]
+
+
+@app.get("/api/strategies/{strategy_id}/excursions")
+async def get_strategy_excursions(
+    request: Request,
+    strategy_id: str,
+    symbol: str = Query(default="BTCUSDT", description="Symbol: BTCUSDT, ETHUSDT"),
+):
+    """Per-trade mark-to-market drawdown, MAE and MFE rebuilt from 30m candles."""
+    sym = symbol.upper()
+    target_map = STRATEGIES_MAP_ETH if sym == "ETHUSDT" else STRATEGIES_MAP
+    if strategy_id not in target_map:
+        raise HTTPException(status_code=404, detail=f"Strategy '{strategy_id}' not found for symbol {sym}")
+    if not await request_has_pro_access(request):
+        return {"strategy_id": strategy_id, "symbol": sym, "locked": True, "trades": {}}
+    strategy = enrich_strategy_with_live(target_map[strategy_id], symbol=sym)
+    trades = await asyncio.to_thread(_strategy_excursions, strategy, sym)
+    return {"strategy_id": strategy_id, "symbol": sym, "locked": False, "candles": "30m", "trades": trades}
+
+
 @app.get("/api/floor")
 async def get_floor_state(request: Request):
     btc_price = binance_manager.get_ticker("BTCUSDT").get("price", 77300.0)
     eth_price = binance_manager.get_ticker("ETHUSDT").get("price", 2645.20)
-    state = floor_engine.get_floor_state(current_btc_price=btc_price, current_eth_price=eth_price)
+    # Floor state reads catalogs and telemetry (~1 s); keep it off the event loop.
+    state = await asyncio.to_thread(floor_engine.get_floor_state, current_btc_price=btc_price, current_eth_price=eth_price)
     is_pro = await request_has_pro_access(request)
     return redact_floor_state(state, is_pro=is_pro)
 
@@ -993,21 +1023,11 @@ async def simulate_signal(
         "symbol": fmt_sym,
         "asset": sym,
         "ticket": public_ticket,
-        "floor": public_floor_state
+        "floor": public_floor_state,
+        # Demo ticket from the pixel floor, not an engine position. Clients
+        # must not show it as a real algo activation.
+        "simulated": True,
     })
-    # Record to Supabase audit log if connected
-    try:
-        from supabase_client import record_live_signal
-        record_live_signal({
-            "strategy_id": strat["id"],
-            "symbol": sym,
-            "type": strat["type"],
-            "price": price,
-            "confidence": ticket.get("confidence", 95),
-            "ticket": ticket
-        })
-    except Exception as e:
-        logger.debug(f"Supabase signal audit skipped: {e}")
 
     return {"message": "Signal triggered successfully", "ticket": redact_live_ticket(ticket, is_pro=is_pro)}
 
@@ -1055,9 +1075,189 @@ async def get_live_signals_telemetry(
 ):
     """Returns entitlement-filtered autonomous live signal telemetry."""
     from live_signal_engine import live_signal_engine
-    telemetry = live_signal_engine.get_live_telemetry(symbol=symbol)
+    telemetry = await asyncio.to_thread(live_signal_engine.get_live_telemetry, symbol=symbol)
     is_pro = await request_has_pro_access(request)
     return redact_live_telemetry(telemetry, is_pro=is_pro)
+
+@app.get("/api/signals/radar")
+async def get_signal_radar(events: int = Query(default=30, ge=0, le=200)):
+    """Public Signal Radar: entry proximity of flat algos, exit proximity of open positions."""
+    from live_signal_engine import live_signal_engine
+    from signal_radar import build_radar
+
+    radar = build_radar(live_signal_engine)
+    tracker = live_signal_engine.radar_tracker
+    radar["events"] = tracker.recent(events)
+    radar["tracker"] = {"primed": tracker._primed, "tracked_setups": len(tracker._state),
+                        "last_eval": live_signal_engine._radar_last_eval}
+    return radar
+
+_MARKET_YEARLY_CACHE: dict = {}
+
+
+def _market_daily(sym: str):
+    """Daily candles for buy-and-hold stats: the start-up parquet frame plus any
+    newer fully-closed daily candles from the live klines cache."""
+    from market_stats import merge_closed_daily
+
+    daily = (PARQUET_DFS_ETH if sym == "ETHUSDT" else PARQUET_DFS).get("1d")
+    live = (KLINES_CACHE_ETH if sym == "ETHUSDT" else KLINES_CACHE).get("1d") or []
+    return merge_closed_daily(daily, live, int(time.time() * 1000))
+
+
+@app.get("/api/market/monthly")
+async def get_market_monthly(symbol: str = Query(default="BTCUSDT", description="Symbol: BTCUSDT, ETHUSDT")):
+    """Public calendar-month buy-and-hold returns of the asset (closed daily candles)."""
+    from market_stats import monthly_buy_and_hold
+
+    sym = symbol.upper()
+    daily = _market_daily(sym)
+    if daily is None or daily.empty:
+        return {"symbol": sym, "monthly": []}
+    key = int(daily["timestamp"].iloc[-1]) if "timestamp" in daily.columns else len(daily)
+    cached = _MARKET_MONTHLY_CACHE.get(sym)
+    if not cached or cached[0] != key:
+        cached = (key, monthly_buy_and_hold(daily))
+        _MARKET_MONTHLY_CACHE[sym] = cached
+    return {"symbol": sym, "monthly": cached[1]}
+
+
+_MARKET_MONTHLY_CACHE: dict = {}
+
+_HL_CLIENTS: dict = {}
+_MONTH_RE = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
+
+
+def _hl_client(network: str = "mainnet"):
+    if network not in _HL_CLIENTS:
+        from hyperliquid_info import HyperliquidInfoClient, INFO_URL, TESTNET_INFO_URL
+
+        _HL_CLIENTS[network] = HyperliquidInfoClient(TESTNET_INFO_URL if network == "testnet" else INFO_URL)
+    return _HL_CLIENTS[network]
+
+
+def _btc_price_lookup():
+    """BTC close at (or just before) a timestamp: hourly bars when available, daily otherwise."""
+    hourly = [(int(c["time"]) * 1000, float(c["close"])) for c in (KLINES_CACHE.get("1h") or [])]
+    daily_df = _market_daily("BTCUSDT")
+    daily = []
+    if daily_df is not None and not daily_df.empty:
+        daily = list(zip((daily_df["timestamp"].astype("int64") + 86_400_000).tolist(), daily_df["close"].astype(float).tolist()))
+
+    def pick(series, t):
+        i = bisect.bisect_right(series, (t, float("inf"))) - 1
+        return series[i][1] if i >= 0 else None
+
+    def price_at(t_ms: int):
+        if hourly and t_ms >= hourly[0][0]:
+            return pick(hourly, t_ms)
+        return pick(daily, t_ms) if daily else None
+
+    return price_at
+
+
+@app.get("/api/portfolio/hyperliquid")
+# Same report for the signed-in wallet; lives under /api/wallet because the
+# session cookie is scoped to that path.
+@app.get("/api/wallet/portfolio")
+async def get_hyperliquid_portfolio(
+    request: Request,
+    address: Optional[str] = Query(default=None, description="Account address (0x...); defaults to the signed-in wallet"),
+    period: str = Query(default="month", description="day | week | month | allTime"),
+    month: Optional[str] = Query(default=None, description="Calendar month for daily PnL, YYYY-MM (UTC)"),
+):
+    """Read-only portfolio report for a Hyperliquid account (public info API, no keys).
+
+    Uses the same network as wallet connections (QUENTRA_HL_NETWORK, testnet by default).
+    """
+    import wallet_api
+    from hyperliquid_info import HyperliquidError, normalize_address
+    from portfolio_report import PERIODS, build_report, month_bounds
+
+    network = wallet_api.network()
+    if address is None:
+        address = wallet_api.require_session(request)
+    try:
+        addr = normalize_address(address)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
+    if period not in PERIODS:
+        raise HTTPException(status_code=422, detail="period must be day, week, month or allTime")
+    now_ms = int(time.time() * 1000)
+    current_month = datetime.utcfromtimestamp(now_ms / 1000).strftime("%Y-%m")
+    month = month or current_month
+    if not _MONTH_RE.match(month) or month > current_month:
+        raise HTTPException(status_code=422, detail="month must be YYYY-MM and not in the future")
+    start, end = month_bounds(month)
+    end = min(end, now_ms + 1)
+    client = _hl_client(network)
+    try:
+        state, spot, portfolio, mids, recent, orders = await asyncio.gather(
+            client.clearinghouse_state(addr), client.spot_state(addr), client.portfolio(addr), client.all_mids(),
+            client.recent_fills(addr), client.open_orders(addr))
+        (m_fills, fills_cut), (m_funding, funding_cut) = await asyncio.gather(
+            client.fills_between(addr, start, end), client.funding_between(addr, start, end))
+    except HyperliquidError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+    report = await asyncio.to_thread(
+        build_report, address=addr, state=state, portfolio=portfolio, mids=mids, recent_fills=recent,
+        open_orders=orders, month=month, month_fills=m_fills, month_funding=m_funding,
+        fills_truncated=fills_cut or funding_cut, period=period, now_ms=now_ms, btc_price_at=_btc_price_lookup(),
+        spot=spot, network=network)
+    try:
+        from position_api import label_algos
+        label_algos(report["positions"], addr, network)
+    except Exception:
+        logger.exception("Could not label algo positions")
+    return report
+
+
+@app.get("/api/landing/summary")
+async def get_landing_summary(symbol: str = Query(default="BTCUSDT", description="Symbol: BTCUSDT, ETHUSDT")):
+    """Public landing-page figures: algorithm totals vs buy & hold (no trade logs)."""
+    from landing_summary import build_landing_summary
+
+    sym = symbol.upper()
+    market = await get_market_yearly(symbol=sym)
+    catalog = STRATEGIES_CATALOG_ETH if sym == "ETHUSDT" else STRATEGIES_CATALOG
+    return build_landing_summary(catalog, sym, market.get("yearly", []), market.get("since_start"))
+
+
+@app.get("/api/market/yearly")
+async def get_market_yearly(symbol: str = Query(default="BTCUSDT", description="Symbol: BTCUSDT, ETHUSDT")):
+    """Public calendar-year buy-and-hold returns of the asset (closed daily candles)."""
+    from market_stats import yearly_buy_and_hold
+
+    sym = symbol.upper()
+    daily = _market_daily(sym)
+    if daily is None or daily.empty:
+        return {"symbol": sym, "yearly": [], "since_start": None}
+    # Daily candles only change once a day: cache on the last candle.
+    key = (sym, int(daily["timestamp"].iloc[-1]) if "timestamp" in daily.columns else len(daily))
+    cached = _MARKET_YEARLY_CACHE.get(sym)
+    if not cached or cached[0] != key:
+        from market_stats import period_buy_and_hold, period_drawdown
+
+        cached = (key, yearly_buy_and_hold(daily), period_drawdown(daily), period_buy_and_hold(daily))
+        _MARKET_YEARLY_CACHE[sym] = cached
+    return {"symbol": sym, "yearly": cached[1], "period_max_drawdown_pct": cached[2], "since_start": cached[3]}
+
+@app.get("/api/signals/feed")
+async def get_signal_feed(
+    request: Request,
+    limit: int = Query(default=30, ge=1, le=200),
+):
+    """Active algos (BTC & ETH), standby algos and recent activation events."""
+    from live_signal_engine import live_signal_engine
+    from signal_feed import build_signal_feed
+
+    if not await request_has_pro_access(request):
+        raise HTTPException(status_code=403, detail="Verified Pro entitlement required")
+    return build_signal_feed(
+        live_signal_engine,
+        {"BTCUSDT": STRATEGIES_CATALOG, "ETHUSDT": STRATEGIES_CATALOG_ETH},
+        limit=limit,
+    )
 
 @app.get("/api/signals/ticket")
 async def get_strategy_live_ticket(
@@ -1073,11 +1273,8 @@ async def get_strategy_live_ticket(
 
 @app.get("/api/db-status")
 async def get_db_status():
-    from supabase_client import get_supabase
-    sb = get_supabase()
     return {
-        "database": "Supabase (PostgreSQL)" if sb else "Local JSON Fallback",
-        "supabase_connected": sb is not None,
+        "database": "Local files (strategy catalogs) + SQLite (wallet.db)",
         "strategies_loaded": len(STRATEGIES_CATALOG),
         "strategies_loaded_eth": len(STRATEGIES_CATALOG_ETH)
     }
@@ -1157,6 +1354,25 @@ if os.path.exists(FRONTEND_DIST_DIR):
                 StaticFiles(directory=asset_path),
                 name=f"frontend-{asset_dir}",
             )
+
+
+# Temporary design previews for the landing-page redesign (static HTML mockups
+# in backend/runtime/previews, gitignored). Remove once a design is chosen.
+_PREVIEWS = {
+    "a": "option_A.html", "b": "option_B.html", "c": "option_C.html",
+    "a-terminal": "option_A_terminal.html", "b-terminal": "option_B_terminal.html", "c-terminal": "option_C_terminal.html",
+    "m1": "option_M1.html", "m2": "option_M2.html", "m3": "option_M3.html",
+    "portfolio-a": "portfolio_A.html", "portfolio-b": "portfolio_B.html",
+}
+
+
+@app.get("/preview/{name}", include_in_schema=False)
+async def serve_design_preview(name: str):
+    fname = _PREVIEWS.get(name.lower())
+    path = os.path.join(BASE_DIR, "runtime", "previews", fname) if fname else None
+    if not path or not os.path.exists(path):
+        raise HTTPException(status_code=404, detail="Preview not found")
+    return FileResponse(path, media_type="text/html", headers=NO_CACHE_HEADERS)
 
 
 @app.get("/{full_path:path}", include_in_schema=False)

@@ -1,0 +1,181 @@
+"""Execution settings, per-algo positions and the decision log (same SQLite file
+as wallet sessions). One row per (wallet, network, algo, coin)."""
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+import time
+from pathlib import Path
+from typing import Optional
+
+from wallet_store import DEFAULT_DB
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS exec_settings (
+    address TEXT NOT NULL,
+    network TEXT NOT NULL,
+    trading_enabled INTEGER NOT NULL DEFAULT 0,
+    max_slippage_bps INTEGER NOT NULL DEFAULT 100,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (address, network)
+);
+CREATE TABLE IF NOT EXISTS algo_settings (
+    address TEXT NOT NULL,
+    network TEXT NOT NULL,
+    strategy_id TEXT NOT NULL,
+    coin TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    alloc_usd REAL NOT NULL DEFAULT 0,
+    leverage INTEGER NOT NULL DEFAULT 1,
+    updated_at REAL NOT NULL,
+    PRIMARY KEY (address, network, strategy_id, coin)
+);
+CREATE TABLE IF NOT EXISTS algo_positions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    address TEXT NOT NULL,
+    network TEXT NOT NULL,
+    strategy_id TEXT NOT NULL,
+    coin TEXT NOT NULL,
+    side TEXT NOT NULL,
+    size REAL NOT NULL,
+    entry_px REAL NOT NULL,
+    engine_entry REAL NOT NULL,
+    sl_oid INTEGER,
+    sl_px REAL,
+    open_key TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'open',
+    opened_at REAL NOT NULL,
+    closed_at REAL,
+    exit_px REAL,
+    UNIQUE (address, network, strategy_id, coin, open_key)
+);
+CREATE INDEX IF NOT EXISTS algo_positions_open ON algo_positions (address, network, status);
+CREATE TABLE IF NOT EXISTS exec_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    address TEXT NOT NULL,
+    network TEXT NOT NULL,
+    strategy_id TEXT,
+    coin TEXT,
+    action TEXT NOT NULL,
+    ok INTEGER NOT NULL,
+    detail TEXT NOT NULL,
+    data TEXT,
+    created_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS exec_log_owner ON exec_log (address, network, id);
+"""
+
+
+class ExecutionStore:
+    def __init__(self, db_path: Path | str = DEFAULT_DB):
+        self._db_path = Path(db_path)
+        self._db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        with self._conn() as c:
+            c.executescript(SCHEMA)
+
+    def _conn(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self._db_path, timeout=10)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    # ------------------------------------------------------------ settings
+    def settings(self, address: str, network: str) -> dict:
+        with self._conn() as c:
+            row = c.execute("SELECT * FROM exec_settings WHERE address = ? AND network = ?", (address, network)).fetchone()
+        if not row:
+            return {"trading_enabled": False, "max_slippage_bps": 100}
+        return {"trading_enabled": bool(row["trading_enabled"]), "max_slippage_bps": int(row["max_slippage_bps"])}
+
+    def set_settings(self, address: str, network: str, *, trading_enabled: Optional[bool] = None,
+                     max_slippage_bps: Optional[int] = None) -> dict:
+        cur = self.settings(address, network)
+        if trading_enabled is not None:
+            cur["trading_enabled"] = bool(trading_enabled)
+        if max_slippage_bps is not None:
+            cur["max_slippage_bps"] = int(max_slippage_bps)
+        with self._lock, self._conn() as c:
+            c.execute("INSERT INTO exec_settings VALUES (?, ?, ?, ?, ?) ON CONFLICT(address, network) DO UPDATE SET "
+                      "trading_enabled = excluded.trading_enabled, max_slippage_bps = excluded.max_slippage_bps, updated_at = excluded.updated_at",
+                      (address, network, int(cur["trading_enabled"]), cur["max_slippage_bps"], time.time()))
+        return cur
+
+    def algo_settings(self, address: str, network: str) -> list[dict]:
+        with self._conn() as c:
+            rows = c.execute("SELECT * FROM algo_settings WHERE address = ? AND network = ?", (address, network)).fetchall()
+        return [dict(r, enabled=bool(r["enabled"])) for r in rows]
+
+    def set_algo(self, address: str, network: str, strategy_id: str, coin: str, *, enabled: bool, alloc_usd: float, leverage: int) -> None:
+        with self._lock, self._conn() as c:
+            c.execute("INSERT INTO algo_settings VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(address, network, strategy_id, coin) "
+                      "DO UPDATE SET enabled = excluded.enabled, alloc_usd = excluded.alloc_usd, leverage = excluded.leverage, updated_at = excluded.updated_at",
+                      (address, network, strategy_id, coin, int(enabled), float(alloc_usd), int(leverage), time.time()))
+
+    def subscribers(self, network: str, strategy_id: str, coin: str) -> list[dict]:
+        """Wallets with trading on and this algo enabled."""
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT a.* , s.max_slippage_bps FROM algo_settings a JOIN exec_settings s "
+                "ON s.address = a.address AND s.network = a.network "
+                "WHERE a.network = ? AND a.strategy_id = ? AND a.coin = ? AND a.enabled = 1 AND s.trading_enabled = 1 AND a.alloc_usd > 0",
+                (network, strategy_id, coin)).fetchall()
+        return [dict(r) for r in rows]
+
+    # ----------------------------------------------------------- positions
+    def open_position(self, address: str, network: str, strategy_id: str, coin: str) -> Optional[dict]:
+        with self._conn() as c:
+            row = c.execute("SELECT * FROM algo_positions WHERE address = ? AND network = ? AND strategy_id = ? AND coin = ? "
+                            "AND status = 'open' ORDER BY id DESC LIMIT 1", (address, network, strategy_id, coin)).fetchone()
+        return dict(row) if row else None
+
+    def open_positions(self, address: str, network: str) -> list[dict]:
+        with self._conn() as c:
+            rows = c.execute("SELECT * FROM algo_positions WHERE address = ? AND network = ? AND status = 'open'", (address, network)).fetchall()
+        return [dict(r) for r in rows]
+
+    def all_open_positions(self, network: str) -> list[dict]:
+        with self._conn() as c:
+            rows = c.execute("SELECT * FROM algo_positions WHERE network = ? AND status = 'open'", (network,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def has_open_key(self, address: str, network: str, strategy_id: str, coin: str, open_key: str) -> bool:
+        with self._conn() as c:
+            return c.execute("SELECT 1 FROM algo_positions WHERE address = ? AND network = ? AND strategy_id = ? AND coin = ? AND open_key = ?",
+                             (address, network, strategy_id, coin, open_key)).fetchone() is not None
+
+    def record_open(self, address: str, network: str, strategy_id: str, coin: str, *, side: str, size: float, entry_px: float,
+                    engine_entry: float, open_key: str) -> int:
+        with self._lock, self._conn() as c:
+            cur = c.execute("INSERT INTO algo_positions (address, network, strategy_id, coin, side, size, entry_px, engine_entry, open_key, opened_at) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (address, network, strategy_id, coin, side, size, entry_px, engine_entry, open_key, time.time()))
+            return int(cur.lastrowid)
+
+    def update_position(self, pos_id: int, **fields) -> None:
+        if not fields:
+            return
+        cols = ", ".join(f"{k} = ?" for k in fields)
+        with self._lock, self._conn() as c:
+            c.execute(f"UPDATE algo_positions SET {cols} WHERE id = ?", (*fields.values(), pos_id))
+
+    def close_position(self, pos_id: int, exit_px: Optional[float]) -> None:
+        self.update_position(pos_id, status="closed", closed_at=time.time(), exit_px=exit_px, sl_oid=None)
+
+    # ------------------------------------------------------------------ log
+    def log(self, address: str, network: str, action: str, detail: str, *, ok: bool = True, strategy_id: Optional[str] = None,
+            coin: Optional[str] = None, data: Optional[dict] = None) -> None:
+        with self._lock, self._conn() as c:
+            c.execute("INSERT INTO exec_log (address, network, strategy_id, coin, action, ok, detail, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                      (address, network, strategy_id, coin, action, int(ok), detail, json.dumps(data) if data else None, time.time()))
+
+    def recent_log(self, address: str, network: str, limit: int = 30) -> list[dict]:
+        with self._conn() as c:
+            rows = c.execute("SELECT * FROM exec_log WHERE address = ? AND network = ? ORDER BY id DESC LIMIT ?",
+                             (address, network, limit)).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r, ok=bool(r["ok"]))
+            d["data"] = json.loads(d["data"]) if d.get("data") else None
+            out.append(d)
+        return out

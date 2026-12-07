@@ -25,31 +25,42 @@ Platform trading kuantitatif dan visualisasi sinyal Bitcoin (**BTCUSDT**) yang m
 3. **Koneksi Live WebSocket Binance**:
    - Backend terhubung otomatis ke WebSocket publik Binance (`wss://stream.binance.com:9443/ws/btcusdt@ticker` dan `kline_30m`).
    - Menyediakan streaming harga live BTCUSDT secara real-time, statistik 24 jam (High, Low, Volume, % Change).
-   - Fallback cerdas dan penggabungan dengan dataset historis lokal dari `/home/ubuntu/BTC-analysis/data`.
+   - Data historis lokal di `backend/data/*.parquet` (BTC & ETH, 30m–1w), otomatis dilengkapi candle yang terlewat dari Binance saat start.
    - Reconnect otomatis jika koneksi terputus.
 
-4. **Katalog 8 Algoritma Trading Unggulan (Long & Short)**:
+4. **Katalog 11 Algoritma Trading (Long & Short, BTCUSDT & ETHUSDT)**:
    - **Long Strategies**:
-     1. **Pippo 30M Alpha (Pure Runner)**: Asymmetric structure (36-bar entry / 96-bar exit) + filter makro 4H SMA 111 & 1H EMA 50 (+2,185.4% return).
-     2. **Pippo 1h Enhanced (Flagship SMC)**: Transpiled SMC ke 1H dengan trailing floor 48 jam & breakeven dinamis +5% (+2,312.35% return, Win Rate 65.62%, Profit Factor 3.81x).
-     3. **Pippo 30m Scalp-Runner**: Hybrid take-profit (ambil 30% cuan di +4.0% dan biarkan 70% sisa posisi berlari bebas risiko) (+1,780.2% return, Win Rate 69.33%).
-     4. **Pure Macro Weekly MA55**: Model siklus 4-tahunan Bitcoin (Weekly Close >= MA55 = Long, < MA55 = Short/Cash). Hanya 6 trade selama 6 tahun (+2,067.56% return, Win Rate 66.7%).
-     5. **Pippo 4h Original**: Mesin Smart Money Concepts klasik asli Pine Script v5 (+1,074.17% return, Win Rate 43.54%, Profit Factor 2.19x).
-   - **Short Strategies**:
-     1. **Pippo 30M Short V2 Type A (Active TP)**: Fokus Win Rate tertinggi saat bearish (73.7% Win Rate, Take Profit cepat 12%, Fast Breakeven 1.5%).
-     2. **Pippo 30M Short V2 Type B (Max Frequency)**: Memanfaatkan momentum dump dengan frekuensi trade maksimal (103 trade, +72.9% return, TP 20%).
-     3. **Pippo 30M Short V2 Type C (Defensive Fortress)**: Benteng pertahanan ultra aman (hanya terkena 3 Stop Loss sepanjang 6 tahun sejarah!).
+     1. **Aurelis (`pippo-30m-alpha`)**: Breakout 30M 36-bar dengan filter 4H SMA 111 & 1H EMA 50; stop dikunci ke breakeven (+0.2%) setelah +3%, exit saat structural floor 96-bar (48 jam) jebol, hard stop 5%, target +75%.
+     2. **Novera (`pippo-30m-new-gen`)**: MA-squeeze 30M (MA25/MA50 spread < 0.15%, ATR < 1%) dengan regime 1H dan 4H MA111; force close 0.5% di bawah kedua MA, stop 2%, target +20%.
+     3. **Kairon (`pippo-30m-grd`)**: Varian MA-squeeze Novera tanpa filter 4H (hanya regime 1H).
+     4. **Elaris (`pippo-1h-enhanced`)**: SMC 1H, breakout 16-bar dengan filter 4H SMA 111, exit structural floor 48-bar, hard stop 8%, breakeven lock di +5%, target +75%.
+     5. **Tessara (`pippo-30m-scalp`)**: Aturan entry Aurelis; ambil 30% posisi di +4% lalu kunci stop ke breakeven, 70% sisanya jalan sampai +75% atau structural exit.
+     6. **Mavora (`pure-macro-weekly-ma55`)**: Regime siklus mingguan. BTC: LONG saat weekly close >= MA55, SHORT di bawahnya. ETH: long-only (cash di bawah MA55).
+     7. **Orvane (`pippo-4h-original`)**: SMC klasik Pine Script v5 di 4H, entry 5-bar BOS di atas SMA 111, exit bearish CHoCH, hard stop 15%, target +75%.
+     8. **Orvane VT (`pippo-4h-original-vt`)**: Sinyal identik Orvane; ukuran posisi saat entry = min(1, 40% / volatilitas tahunan 30 hari) untuk drawdown lebih dangkal.
+   - **Short Strategies** (aktif hanya saat weekly close < MA55):
+     1. **Noxara (`pippo-30m-short-v2-a`)**: Breakdown 32-bar + filter 4H < SMA 111, fast breakeven 1.5%, TP 12%, hard stop 5%.
+     2. **Velora (`pippo-30m-short-v2-b`)**: Entry 28-bar lebih cepat, fast breakeven 2.5%, TP 20%, hard stop 5%.
+     3. **Sorevia (`pippo-30m-short-v2-c`)**: Exit struktural cepat 16-bar + filter 4H, fast breakeven 2.5%, TP 50%, hard stop 6%.
+   - **Metrik performa** (return, CAGR, win rate, profit factor, drawdown, YoY) dihitung otomatis dari trade log dan selalu terbaru di aplikasi/API. Seluruh trade log sejak 2020 dihasilkan oleh engine live yang sama di atas candle Binance terverifikasi, dengan fee 0.09% per sisi (0.18% round-trip).
 
-5. **Algo Explorer & Preference Matcher**:
+5. **Signal Radar (near entry / near exit)**:
+   - Menilai setiap algo dengan aturan engine yang sama: **ARMED** (semua filter lolos, tinggal harga close melewati level), **BLOCKED** (harga dekat tapi filter belum lolos, disebutkan filter mana), atau **WATCHING** (jauh / level sudah terlewati).
+   - Jarak ditampilkan dalam % dan kelipatan ATR timeframe algo; countdown ke candle close berikutnya; algo yang menunggu level sama digabung jadi satu baris.
+   - Radar exit untuk posisi terbuka: stop / breakeven, exit struktural, MA force close, flip MA55 mingguan, dan target.
+   - Peluang historis per tingkat kedekatan (replay 2020-sekarang, `research/quant-2026-12/radar_calibration.py`), alert in-app satu kali per setup dengan sensitivitas Early / Normal / Tight dan pilihan algo yang dipantau.
+   - Endpoint publik: `GET /api/signals/radar`.
+
+6. **Algo Explorer & Preference Matcher**:
    - Filter cepat berdasarkan arah (Long / Short / All), timeframe (30m, 1h, 4h, 1W), dan gaya risiko.
    - Pilihan tampilan: **Card Grid View** atau **Comparison Matrix Table**.
    - Modal deep-dive per strategi dengan metrik lengkap, parameter aturan, breakdown YoY (2020–2026), dan tabel riwayat trade lengkap dengan fitur pencarian.
 
-6. **Kalkulator Risiko & Likuidasi Leverage**:
+7. **Kalkulator Risiko & Likuidasi Leverage**:
    - Perhitungan matematis keamanan margin 20% dengan leverage 5x (Effective leverage 1.0x).
    - Menghitung jarak likuidasi riil Bitcoin (-96%) dan proyeksi compounding modal awal.
 
-7. **Audio FX Retro 8-Bit Synthesizer**:
+8. **Audio FX Retro 8-Bit Synthesizer**:
    - Efek suara chiptune arcade yang disintesis langsung via Web Audio API browser (klik tombol, select algo, dan dispatch sinyal baru), lengkap dengan tombol mute di header.
 
 ---
