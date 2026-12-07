@@ -109,39 +109,3 @@ export function MonthlyReturnsCard({ monthly }) {
     </Card>
   );
 }
-
-export function CostsCard({ costs, period }) {
-  const rows = [
-    { label: 'Trading fees', value: costs.fees },
-    { label: 'Funding (net)', value: costs.funding },
-  ];
-  const net = costs.fees + costs.funding;
-  return (
-    <Card title="Costs & funding" note="This month">
-      <dl className="space-y-2.5 text-[13px]">
-        {rows.map((r) => (
-          <div key={r.label} className="flex justify-between">
-            <dt className="text-apple-muted">{r.label}</dt>
-            <dd className={`font-mono tabular-nums font-semibold ${signClass(r.value)}`}>{fmtUsd(r.value, { sign: true })}</dd>
-          </div>
-        ))}
-        <div className="flex justify-between pt-2.5 border-t border-black/[0.06] dark:border-white/[0.08]">
-          <dt className="text-apple-text font-medium">Net cost</dt>
-          <dd className={`font-mono tabular-nums font-bold ${signClass(net)}`}>{fmtUsd(net, { sign: true })}</dd>
-        </div>
-      </dl>
-      <div className="grid grid-cols-3 gap-2 mt-4">
-        {[
-          ['Max DD', fmtPctSigned(period.max_drawdown_pct, 1), 'text-apple-red'],
-          ['Sharpe', period.sharpe?.toFixed(1) ?? '—', 'text-apple-text'],
-          ['Taker fee', costs.fee_rate_pct == null ? '—' : `${costs.fee_rate_pct}%`, 'text-apple-text'],
-        ].map(([l, v, c]) => (
-          <div key={l} className="rounded-xl px-2.5 py-2 bg-black/[0.03] dark:bg-white/[0.04] min-w-0">
-            <div className="text-[10px] text-apple-dim">{l}</div>
-            <div className={`font-mono tabular-nums text-[13px] font-semibold ${c}`}>{v}</div>
-          </div>
-        ))}
-      </div>
-    </Card>
-  );
-}

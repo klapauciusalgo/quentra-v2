@@ -11,7 +11,12 @@ async function call(path, { method = 'GET', body } = {}) {
     body: body ? JSON.stringify(body) : undefined,
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.detail || `Request failed (${res.status})`);
+  if (!res.ok) {
+    const detail = Array.isArray(data.detail) ? data.detail.map((d) => d?.msg).filter(Boolean).join('; ') : data.detail;
+    const err = new Error(typeof detail === 'string' && detail ? detail : `Request failed (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
   return data;
 }
 
@@ -52,3 +57,13 @@ const coinPath = (coin) => `/positions/${encodeURIComponent(coin)}`;
 export const setPositionTpsl = (coin, body) => call(`${coinPath(coin)}/tpsl`, { method: 'POST', body });
 export const closePosition = (coin, fraction = 1) => call(`${coinPath(coin)}/close`, { method: 'POST', body: { fraction } });
 export const closeEveryPosition = () => call('/positions/close-all', { method: 'POST' });
+
+// Manual trading (order panel + open orders). BTC and ETH, cross margin.
+export const getTradeInfo = (coin) => call(`/trade-info?coin=${encodeURIComponent(coin)}`);
+export const setLeverage = (coin, leverage) => call('/leverage', { method: 'POST', body: { coin, leverage } });
+/** body: { coin, side:'long'|'short', type:'market'|'limit', size, limit_px?, tif?, reduce_only?, sl_px?, tp_px? } */
+export const placeOrder = (body) => call('/orders', { method: 'POST', body });
+export const getOpenOrders = () => call('/orders');
+export const cancelOrder = (coin, oid) => call(`/orders/${encodeURIComponent(coin)}/${encodeURIComponent(oid)}`, { method: 'DELETE' });
+/** Cancels resting limit orders only (TP/SL stay); coin null = every coin. */
+export const cancelAllOrders = (coin = null) => call('/orders/cancel-all', { method: 'POST', body: { coin } });

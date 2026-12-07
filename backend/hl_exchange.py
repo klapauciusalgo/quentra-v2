@@ -236,6 +236,39 @@ class HyperliquidExchange:
         out["trigger_px"] = tpx
         return out
 
+    async def active_asset_data(self, user: str, coin: str) -> dict:
+        """Per-coin leverage setting, mark price and available-to-trade for a user."""
+        return await self.info({"type": "activeAssetData", "user": user, "coin": coin})
+
+    async def place_order(self, private_key: str, coin: str, is_buy: bool, size: float, limit_px: float, *, tif: str,
+                          reduce_only: bool = False, sl_px: Optional[float] = None, tp_px: Optional[float] = None,
+                          tpsl_slippage: float = 0.05) -> dict:
+        """One limit order (tif Gtc/Alo/Ioc), optionally with entry-attached TP/SL.
+
+        With TP/SL the order goes out with grouping normalTpsl: the children are
+        reduce-only trigger-market orders sized like the entry. Hyperliquid holds
+        them until the entry fills ("waitingForFill"), activates them on fill
+        ("waitingForTrigger"), drops them if the entry is cancelled, and cancels
+        them when the position is flat. Size and price must already be rounded.
+        Returns _first_status of the entry; a child rejection raises ExchangeError.
+        """
+        a = await self.asset(coin)
+        wires = [order_wire(a["index"], is_buy, limit_px, size, reduce_only, {"limit": {"tif": tif}})]
+        for kind, px in (("sl", sl_px), ("tp", tp_px)):
+            if px is None:
+                continue
+            tpx = round_price(px, a["szDecimals"])
+            lim = round_price(tpx * (1 - tpsl_slippage if is_buy else 1 + tpsl_slippage), a["szDecimals"], not is_buy)
+            wires.append(order_wire(a["index"], not is_buy, lim, size, True,
+                                    {"trigger": {"isMarket": True, "triggerPx": tpx, "tpsl": kind}}))
+        grouping = "normalTpsl" if len(wires) > 1 else "na"
+        res = await self._exchange(private_key, {"type": "order", "orders": wires, "grouping": grouping})
+        out = _first_status(res, limit_px=limit_px, size=size)
+        for st in ((((res.get("response") or {}).get("data") or {}).get("statuses")) or [])[1:]:
+            if isinstance(st, dict) and "error" in st:
+                out["tpsl_error"] = st["error"]
+        return out
+
     async def cancel(self, private_key: str, coin: str, oid: int) -> None:
         a = await self.asset(coin)
         await self._exchange(private_key, cancel_action(a["index"], int(oid)))

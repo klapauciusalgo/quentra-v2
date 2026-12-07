@@ -14,13 +14,14 @@ function Kpi({ label, value, valueClass = 'text-apple-text', sub, children, clas
 }
 
 export default function PortfolioKpis({ data }) {
-  const { account, period, positions } = data;
+  const { account, period, positions, costs } = data;
+  const netCost = costs.fees + costs.funding;
   const spark = period.series.slice(-30).map((p) => p.value);
   // Comparing an untouched account with BTC would read as "beat BTC by 39%".
   const idle = !period.pnl && !period.closed_trades && !positions.length;
   const marginTone = account.margin_usage_pct >= 70 ? '--apple-red' : account.margin_usage_pct >= 45 ? '--apple-orange' : '--apple-green';
   return (
-    <section aria-label="Key figures" className="grid grid-cols-2 lg:grid-cols-[1.35fr_repeat(4,minmax(0,1fr))] gap-3">
+    <section aria-label="Key figures" className="grid grid-cols-2 lg:grid-cols-[1.35fr_repeat(5,minmax(0,1fr))] gap-3">
       <Kpi label="Account value" value={fmtUsd(account.value)} valueClass="text-[28px] sm:text-[30px] text-apple-text" className="col-span-2 lg:col-span-1"
         sub={<><span className={`font-mono ${signClass(period.pnl)}`}>{fmtUsd(period.pnl, { sign: true })} ({fmtPctSigned(period.return_pct)})</span> past 30 days</>}>
         <svg viewBox="0 0 300 40" preserveAspectRatio="none" className="w-full h-10 mt-1" aria-hidden="true">
@@ -42,6 +43,22 @@ export default function PortfolioKpis({ data }) {
         <div className="h-1.5 rounded-full mt-2.5 overflow-hidden" style={{ background: tint('--apple-muted', 16) }}
           role="meter" aria-valuemin={0} aria-valuemax={100} aria-valuenow={account.margin_usage_pct} aria-label="Margin usage">
           <div className="h-full rounded-full" style={{ width: `${Math.min(100, account.margin_usage_pct)}%`, background: `var(${marginTone})` }} />
+        </div>
+      </Kpi>
+      <Kpi label="Costs & funding · this month" value={fmtUsd(netCost, { sign: true })} valueClass={`text-xl ${signClass(netCost)}`}
+        className="col-span-2 lg:col-span-1">
+        <dl className="mt-1 space-y-0.5 text-[11px]">
+          {[['Fees', costs.fees], ['Funding (net)', costs.funding]].map(([l, v]) => (
+            <div key={l} className="flex justify-between gap-2">
+              <dt className="text-apple-dim">{l}</dt>
+              <dd className={`font-mono tabular-nums ${signClass(v)}`}>{fmtUsd(v, { sign: true })}</dd>
+            </div>
+          ))}
+        </dl>
+        <div className="mt-1.5 flex flex-wrap gap-x-2.5 gap-y-0.5 text-[10px] text-apple-dim">
+          <span>Max DD <span className="font-mono tabular-nums text-apple-red">{fmtPctSigned(period.max_drawdown_pct, 1)}</span></span>
+          <span>Sharpe <span className="font-mono tabular-nums text-apple-text">{period.sharpe?.toFixed(1) ?? '—'}</span></span>
+          <span>Taker <span className="font-mono tabular-nums text-apple-text">{costs.fee_rate_pct == null ? '—' : `${costs.fee_rate_pct}%`}</span></span>
         </div>
       </Kpi>
     </section>

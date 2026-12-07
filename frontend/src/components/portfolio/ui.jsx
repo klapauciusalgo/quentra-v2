@@ -63,7 +63,10 @@ export function Toggle({ checked, onChange, label, disabled = false }) {
 }
 
 export function Segmented({ options, value, onChange, label, size = 'md' }) {
-  const pad = size === 'sm' ? 'px-2.5 py-1 text-[11px] min-h-[28px]' : 'px-3 py-1.5 text-xs min-h-[34px]';
+  // 'touch': 40px targets on phones, compact from sm up (trading forms).
+  const pad = size === 'sm' ? 'px-2.5 py-1 text-[11px] min-h-[28px]'
+    : size === 'touch' ? 'px-3 py-1 text-[12px] min-h-[40px] sm:min-h-[30px]'
+    : 'px-3 py-1.5 text-xs min-h-[34px]';
   return (
     <div role="tablist" aria-label={label} className="inline-flex gap-0.5 p-[3px] rounded-xl bg-black/[0.05] dark:bg-white/[0.07]">
       {options.map((o) => (

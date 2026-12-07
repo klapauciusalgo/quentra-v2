@@ -1,8 +1,8 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { demoPortfolio, fromHyperliquidReport, recentMonths } from '../../utils/portfolio';
 import { shortAddress } from '../../utils/wallet';
-import { fetchLivePortfolio, setPositionTpsl, closePosition, closeEveryPosition } from '../../utils/walletApi';
-import { Pill, tint } from './ui';
+import { fetchLivePortfolio, setPositionTpsl, closePosition, closeEveryPosition, getTradeInfo, setLeverage, placeOrder } from '../../utils/walletApi';
+import { Card, Pill, tint } from './ui';
 import WalletConnectCard from './WalletConnectCard';
 import PortfolioKpis from './PortfolioKpis';
 import EquityCurveCard from './EquityCurveCard';
@@ -10,8 +10,12 @@ import DailyPnlCalendar from './DailyPnlCalendar';
 import PositionsCard from './PositionsCard';
 import AutomationCard from './AutomationCard';
 import LiveAutomationCard from './LiveAutomationCard';
+import MarketPanel from './MarketPanel';
+import OrderPanel from './OrderPanel';
+import OpenOrdersCard from './OpenOrdersCard';
+import { useHlMarket } from './useHlMarket';
 import { allocationRows } from '../../utils/execution';
-import { AllocationCard, ActivityCard, MonthlyReturnsCard, CostsCard } from './SideCards';
+import { AllocationCard, ActivityCard, MonthlyReturnsCard } from './SideCards';
 
 const REFRESH_MS = 30_000;
 const LIVE_RANGES = [['day', '24H'], ['week', '7D'], ['month', '30D'], ['allTime', 'All']];
@@ -75,7 +79,7 @@ function LiveSkeleton() {
   const block = (cls) => <div className={`apple-glass rounded-3xl animate-pulse ${cls}`} style={{ background: tint('--apple-muted', 6) }} />;
   return (
     <div className="space-y-4" aria-busy="true" aria-label="Loading your Hyperliquid account">
-      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">{[0, 1, 2, 3, 4].map((i) => <React.Fragment key={i}>{block('h-28')}</React.Fragment>)}</div>
+      <div className="grid grid-cols-2 lg:grid-cols-6 gap-3">{[0, 1, 2, 3, 4, 5].map((i) => <React.Fragment key={i}>{block('h-28')}</React.Fragment>)}</div>
       <div className="grid lg:grid-cols-3 gap-4">{block('h-80 lg:col-span-2')}{block('h-80')}</div>
     </div>
   );
@@ -151,6 +155,39 @@ export default function PortfolioDashboard() {
     };
   }, [isDemo, agentActive, live.patchPositions]);
 
+  // Manual trading: one coin shared by the order book and the order ticket, one market feed.
+  const [tradeCoin, setTradeCoin] = useState('BTC');
+  const network = session?.network || 'mainnet';
+  const market = useHlMarket(tradeCoin, network);
+  const [pick, setPick] = useState(null);
+  const onPickPrice = useCallback((px) => setPick({ px, at: Date.now() }), []);
+  // Positions last shown: re-applied when a write's read-back came back empty (null),
+  // which still schedules a full refresh instead of clearing the table.
+  const shownPositions = useRef(null);
+  shownPositions.current = live.data?.positions;
+  const trade = useMemo(() => {
+    if (isDemo) return undefined; // reads need only the wallet session; writes are gated by canWrite
+    const after = (res) => {
+      live.patchPositions(Array.isArray(res?.positions) ? res.positions : shownPositions.current);
+      setActionTick((t) => t + 1);
+      return res;
+    };
+    return {
+      canWrite: agentActive, // same gate as `manage`
+      getInfo: (coin) => getTradeInfo(coin),
+      setLeverage: (coin, lev) => setLeverage(coin, lev).then((res) => { setActionTick((t) => t + 1); return res; }),
+      place: (body) => placeOrder(body).then(after),
+    };
+  }, [isDemo, agentActive, live.patchPositions]);
+  // A cancelled TP/SL changes the positions table: refresh the report shortly after.
+  const onOrdersChanged = useCallback(() => {
+    setActionTick((t) => t + 1);
+    live.patchPositions(shownPositions.current);
+  }, [live.patchPositions]);
+  const tradeDisabledReason = !connected ? 'Connect a Hyperliquid wallet (below) to trade BTC and ETH from Quentra.'
+    : isDemo ? 'Your Hyperliquid account could not be loaded, so trading is paused. Try Refresh.'
+    : 'Approve the trading agent in the wallet card to place orders. You can preview an order meanwhile.';
+
   return (
     <div className="space-y-4">
       <header className="flex flex-wrap items-center justify-between gap-3">
@@ -192,6 +229,16 @@ export default function PortfolioDashboard() {
             </p>
           )}
 
+          <section aria-label="Trade" className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_380px] gap-4 items-stretch">
+            <Card title={`${tradeCoin}-PERP market`} note="Live Hyperliquid order book and trades · click a price to use it in a limit order" className="order-2 lg:order-1 h-full flex flex-col">
+              <MarketPanel coin={tradeCoin} network={network} market={market} onPickPrice={onPickPrice} />
+            </Card>
+            <div className="order-1 lg:order-2 min-w-0">
+              <OrderPanel coin={tradeCoin} onCoin={setTradeCoin} market={market} trade={trade}
+                disabledReason={tradeDisabledReason} pick={pick} refreshKey={actionTick} className="h-full" />
+            </div>
+          </section>
+
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 items-start">
             <div className="lg:col-span-2 grid grid-cols-1 lg:grid-cols-2 gap-4 min-w-0">
               <EquityCurveCard
@@ -202,6 +249,7 @@ export default function PortfolioDashboard() {
               />
               <DailyPnlCalendar key={isDemo ? 'demo' : 'live'} daily={daily} months={months} onNeedMonth={isDemo ? undefined : live.loadMonth} />
               <PositionsCard positions={data.positions} manage={manage} />
+              <OpenOrdersCard available={!isDemo} refreshKey={actionTick} canCancel={agentActive} onChanged={onOrdersChanged} />
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-4 min-w-0">
               {isDemo
@@ -210,7 +258,6 @@ export default function PortfolioDashboard() {
               <AllocationCard automation={automation} exposure={data.exposure} />
               <ActivityCard activity={data.activity} note={isDemo ? undefined : 'Latest orders on this account'} />
               <MonthlyReturnsCard monthly={data.monthly} />
-              <CostsCard costs={data.costs} period={data.period} />
             </div>
           </div>
         </>

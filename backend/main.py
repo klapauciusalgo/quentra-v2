@@ -446,6 +446,8 @@ from execution_api import router as execution_router
 app.include_router(execution_router)
 from position_api import router as position_router
 app.include_router(position_router)
+from order_api import router as order_router
+app.include_router(order_router)
 
 # Enable CORS for frontend Vite development & production
 app.add_middleware(

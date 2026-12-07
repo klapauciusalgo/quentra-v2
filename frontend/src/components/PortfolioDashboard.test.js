@@ -17,7 +17,7 @@ test('App exposes a Portfolio view that renders only the dashboard', () => {
 });
 
 test('dashboard composes option A cards plus the daily PnL calendar', () => {
-  for (const c of ['PortfolioKpis', 'EquityCurveCard', 'DailyPnlCalendar', 'PositionsCard', 'AutomationCard', 'AllocationCard', 'ActivityCard', 'MonthlyReturnsCard', 'CostsCard']) {
+  for (const c of ['PortfolioKpis', 'EquityCurveCard', 'DailyPnlCalendar', 'PositionsCard', 'AutomationCard', 'AllocationCard', 'ActivityCard', 'MonthlyReturnsCard']) {
     assert.match(dash, new RegExp(`<${c}\\b`), c);
   }
 });
@@ -65,4 +65,35 @@ test('positions panel: TP/SL, close and close-all for every position', () => {
   const api = read('..', 'utils', 'walletApi.js');
   assert.match(api, /\/positions\/close-all/);
   assert.match(api, /encodeURIComponent\(coin\)/);
+});
+
+test('manual trading: order book + order ticket share one coin and one market feed', () => {
+  const panel = read('portfolio', 'OrderPanel.jsx');
+  const orders = read('portfolio', 'OpenOrdersCard.jsx');
+  assert.equal(dash.match(/useHlMarket\(/g).length, 1); // the feed is opened once
+  assert.match(dash, /useHlMarket\(tradeCoin, network\)/);
+  assert.match(dash, /<MarketPanel coin=\{tradeCoin\} network=\{network\} market=\{market\} onPickPrice=\{onPickPrice\} \/>/);
+  assert.match(dash, /<OrderPanel coin=\{tradeCoin\} onCoin=\{setTradeCoin\} market=\{market\} trade=\{trade\}/);
+  assert.match(dash, /if \(isDemo\) return undefined; \/\/ reads need only the wallet session/);
+  assert.match(dash, /canWrite: agentActive, \/\/ same gate as `manage`/);
+  assert.match(dash, /Array\.isArray\(res\?\.positions\) \? res\.positions : shownPositions\.current/); // null read-back -> refetch
+  assert.match(dash, /placeOrder\(body\)\.then\(after\)/); // positions patched + actionTick
+  assert.ok(dash.indexOf('<OpenOrdersCard') > dash.indexOf('<PositionsCard'), 'open orders sit under positions');
+  assert.match(panel, /submitLabel\(side, /); // side, size and coin on the button
+  assert.match(panel, /disabled=\{reduceOnly\}/); // no TP/SL on reduce-only
+  assert.match(panel, /e\.key === 'Escape'/);
+  assert.match(panel, /marginHint\(info\)/);
+  assert.match(orders, /else load\(\)/); // null orders after a write -> refetch
+  assert.match(orders, /No open orders/);
+  assert.match(panel, /A manual order changes the same net position/);
+  assert.match(panel, /message\.warning/);
+  assert.match(panel, /Liq\. price \(est\.\)/);
+  assert.match(panel, /setType\('limit'\)/); // order book click -> limit at that price
+  assert.match(panel, /<fieldset disabled=\{!enabled\}/);
+  assert.match(orders, /Take-profit and stop-loss orders stay in place/);
+  assert.match(orders, /window\.confirm/);
+  assert.match(orders, /REFRESH_MS = 10_000/);
+  const api = read('..', 'utils', 'walletApi.js');
+  for (const fn of ['getTradeInfo', 'setLeverage', 'placeOrder', 'getOpenOrders', 'cancelOrder', 'cancelAllOrders']) assert.match(api, new RegExp(`export const ${fn} =`), fn);
+  assert.match(api, /\/orders\/cancel-all/);
 });

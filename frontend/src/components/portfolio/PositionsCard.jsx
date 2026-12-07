@@ -33,7 +33,7 @@ function Levels({ p }) {
 
 const btn = 'rounded-full px-2.5 min-h-[30px] text-[12px] font-semibold cursor-pointer disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-apple-blue';
 
-function LevelField({ kind, p, value, onChange, error, locked }) {
+export function LevelField({ kind, p, value, onChange, error, locked, touch = false, idPrefix }) {
   const label = kind === 'sl' ? 'Stop-loss' : 'Take-profit';
   const pctLabel = kind === 'sl' ? 'Loss' : 'Gain';
   const tone = kind === 'sl' ? '--apple-red' : '--apple-green';
@@ -63,7 +63,7 @@ function LevelField({ kind, p, value, onChange, error, locked }) {
         <div className="flex gap-1">
           {QUICK[kind].map((pct) => (
             <button key={pct} type="button" onClick={() => fromPct(String(pct))}
-              className="rounded-full px-1.5 py-0.5 text-[10px] font-semibold text-apple-muted hover:text-apple-text cursor-pointer"
+              className={`rounded-full font-semibold text-apple-muted hover:text-apple-text cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-apple-blue ${touch ? 'px-2.5 min-h-[40px] min-w-[40px] sm:min-h-[26px] sm:min-w-0 text-[11px] tabular-nums' : 'px-1.5 py-0.5 text-[10px]'}`}
               style={{ background: tint('--apple-muted', 10) }} aria-label={`${label} ${pct}% ${kind === 'sl' ? 'loss' : 'gain'} from entry`}>{pct}%</button>
           ))}
         </div>
@@ -72,19 +72,20 @@ function LevelField({ kind, p, value, onChange, error, locked }) {
         <div className={`${field} flex-1 min-w-0`}>
           <span className="text-apple-dim text-sm">$</span>
           <input type="text" inputMode="decimal" value={value === 'invalid' ? '' : value} onChange={(e) => fromPrice(e.target.value)} placeholder="Not set"
-            className="w-full min-w-0 bg-transparent py-2 pl-1 text-sm font-mono text-apple-text outline-none" aria-label={`${label} price`} />
+            className={`w-full min-w-0 bg-transparent pl-1 text-sm font-mono tabular-nums text-apple-text outline-none ${touch ? 'py-2.5' : 'py-2'}`} aria-label={`${label} price`}
+            aria-invalid={Boolean(error)} aria-describedby={idPrefix ? `${idPrefix}-${kind}-msg` : undefined} />
           {value && !locked && (
-            <button type="button" onClick={() => fromPrice('')} className="text-apple-dim hover:text-apple-text px-1 cursor-pointer" aria-label={`Remove ${label.toLowerCase()}`}>×</button>
+            <button type="button" onClick={() => fromPrice('')} className={`text-apple-dim hover:text-apple-text px-1 cursor-pointer ${touch ? 'min-w-[32px] min-h-[40px]' : ''}`} aria-label={`Remove ${label.toLowerCase()}`}>×</button>
           )}
         </div>
         <div className={`${field} w-[104px] shrink-0`} title={`${pctLabel} from the entry price (${fmtPx(p.entry)}), before leverage`}>
           <span className="text-apple-dim text-[10px] font-semibold whitespace-nowrap">{pctLabel}</span>
           <input type="text" inputMode="decimal" value={pctText} onChange={(e) => fromPct(e.target.value)} placeholder="—"
-            className="w-full min-w-0 bg-transparent py-2 pl-1.5 text-sm font-mono text-apple-text outline-none text-right" aria-label={`${label} ${pctLabel.toLowerCase()} % from entry`} />
+            className={`w-full min-w-0 bg-transparent pl-1.5 text-sm font-mono tabular-nums text-apple-text outline-none text-right ${touch ? 'py-2.5' : 'py-2'}`} aria-label={`${label} ${pctLabel.toLowerCase()} % from entry`} />
           <span className="text-apple-dim text-sm pl-0.5">%</span>
         </div>
       </div>
-      <p className={`mt-1 text-[11px] min-h-[16px] ${error ? 'text-apple-red' : 'text-apple-dim'}`}>
+      <p id={idPrefix ? `${idPrefix}-${kind}-msg` : undefined} className={`mt-1 text-[11px] min-h-[16px] tabular-nums ${error ? 'text-apple-red' : 'text-apple-dim'}`}>
         {error || (prev ? (
           <>
             At this level <span className={signClass(prev.pnl)}>{fmtUsd(prev.pnl, { sign: true })}</span>
