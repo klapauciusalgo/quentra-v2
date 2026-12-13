@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { fmtUsd, fmtPctSigned, linePoints, drawdowns } from '../../utils/portfolio';
 import { Card, Segmented, signClass } from './ui';
+import { DISPLAY_TZ } from '../../utils/chartTime';
 
 const W = 600, H = 200, DD_H = 44;
 
@@ -61,7 +62,7 @@ export default function EquityCurveCard({ ranges, defaultRange, note }) {
     >
       <div className="flex flex-wrap items-end gap-x-6 gap-y-2 mb-3">
         <div>
-          <div className="text-[11px] text-apple-muted">{hp ? new Date(hp.t).toLocaleString('en-US', { day: 'numeric', month: 'short', year: 'numeric', hour: range === 'day' ? '2-digit' : undefined, minute: range === 'day' ? '2-digit' : undefined, timeZone: 'UTC' }) : 'Range PnL'}</div>
+          <div className="text-[11px] text-apple-muted">{hp ? new Date(hp.t).toLocaleString('en-US', { day: 'numeric', month: 'short', year: 'numeric', hour: range === 'day' ? '2-digit' : undefined, minute: range === 'day' ? '2-digit' : undefined, timeZone: DISPLAY_TZ, hourCycle: 'h23' }) + (range === 'day' ? ' WIB' : '') : 'Range PnL'}</div>
           <div className={`font-mono tabular-nums text-lg font-bold ${hp ? 'text-apple-text' : signClass(model.pnl)}`}>
             {hp ? fmtUsd(hp.value) : `${fmtUsd(model.pnl, { sign: true })}`}
           </div>
@@ -105,7 +106,7 @@ export default function EquityCurveCard({ ranges, defaultRange, note }) {
   );
 }
 
-const fmtDate = (t) => new Date(t).toLocaleDateString('en-US', { day: 'numeric', month: 'short', timeZone: 'UTC' });
+const fmtDate = (t) => new Date(t).toLocaleDateString('en-US', { day: 'numeric', month: 'short', timeZone: DISPLAY_TZ });
 
 function Legend({ color, label, value, dashed }) {
   return (

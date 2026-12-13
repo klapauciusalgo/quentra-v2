@@ -6,8 +6,8 @@ unit-tested with fixture payloads. Conventions:
 * Period return = PnL change over the period / account value at its start.
   Hyperliquid's ``pnlHistory`` excludes deposits and withdrawals, so this is a
   trading return, not a balance change.
-* Daily PnL (calendar) = realized PnL of fills - trading fees + funding, per UTC
-  day. Unrealized moves are not attributed to days.
+* Daily PnL (calendar) = realized PnL of fills - trading fees + funding, per WIB
+  (UTC+7) day; months are WIB calendar months too. Unrealized moves are not attributed to days.
 * Monthly returns come from the all-time PnL curve (linear between its points).
 * Funding sign: positive = received, negative = paid.
 """
@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import calendar
 from collections import OrderedDict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Callable, Iterable, Optional
 
 PERIODS = {"day": "day", "week": "week", "month": "month", "allTime": "allTime"}
@@ -30,19 +30,24 @@ def _f(value, default: float = 0.0) -> float:
     return out if out == out else default
 
 
-def _utc(ms: int) -> datetime:
-    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc)
+# Display time zone of the terminal: WIB (UTC+7, no DST).
+WIB = timezone(timedelta(hours=7), "WIB")
+
+
+def _wib(ms: int) -> datetime:
+    """Epoch ms as a WIB datetime (all day/month buckets are WIB)."""
+    return datetime.fromtimestamp(ms / 1000, tz=WIB)
 
 
 def _month_bounds(month: str) -> tuple[int, int]:
     y, m = (int(x) for x in month.split("-"))
-    start = datetime(y, m, 1, tzinfo=timezone.utc)
-    end = datetime(y + (m == 12), 1 if m == 12 else m + 1, 1, tzinfo=timezone.utc)
+    start = datetime(y, m, 1, tzinfo=WIB)
+    end = datetime(y + (m == 12), 1 if m == 12 else m + 1, 1, tzinfo=WIB)
     return int(start.timestamp() * 1000), int(end.timestamp() * 1000)
 
 
 def month_bounds(month: str) -> tuple[int, int]:
-    """[start, end) in epoch ms for a 'YYYY-MM' month (UTC)."""
+    """[start, end) in epoch ms for a 'YYYY-MM' month (WIB calendar)."""
     return _month_bounds(month)
 
 
@@ -247,7 +252,7 @@ def daily_pnl(month: str, fills: list, funding: list, truncated: bool = False, n
         t = int(f.get("time", 0))
         if not start <= t < end:
             continue
-        key = _utc(t).strftime("%Y-%m-%d")
+        key = _wib(t).strftime("%Y-%m-%d")
         day = days[key]
         day["realized"] += _f(f.get("closedPnl"))
         day["fees"] += _f(f.get("fee"))
@@ -258,7 +263,7 @@ def daily_pnl(month: str, fills: list, funding: list, truncated: bool = False, n
         t = int(f.get("time", 0))
         if not start <= t < end:
             continue
-        days[_utc(t).strftime("%Y-%m-%d")]["funding"] += _f((f.get("delta") or {}).get("usdc"))
+        days[_wib(t).strftime("%Y-%m-%d")]["funding"] += _f((f.get("delta") or {}).get("usdc"))
     for key, day in days.items():
         day["trades"] = len(orders.get(key, ()))
         day["pnl"] = day["realized"] - day["fees"] + day["funding"]
@@ -284,7 +289,7 @@ def monthly_returns(portfolio: list, now_ms: int, months: int = 12) -> list[dict
     av, pnl, _ = _history(portfolio, "allTime")
     if not av or not pnl:
         return []
-    now = _utc(now_ms)
+    now = _wib(now_ms)
     y, m = now.year, now.month
     keys = []
     for _ in range(months):

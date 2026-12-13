@@ -10,7 +10,7 @@ import {
   createSeriesMarkers 
 } from 'lightweight-charts';
 import { formatPrice, formatPercent, playRetroSound } from '../utils/formatters';
-import { formatUtcPlus7Tick, formatUtcPlus7Time } from '../utils/chartTime';
+import { formatUtcPlus7Tick, formatUtcPlus7Time, formatTradeTimeWib } from '../utils/chartTime';
 import { getProcessedMarkers } from '../utils/chartMarkers';
 import { sortTradesByLifecycle, tradeLifecycleTimestamp } from '../utils/tradeTimeline';
 import { API_BASE } from '../config';
@@ -1505,7 +1505,7 @@ export default function TradingChart({
             <Zap className="w-3.5 h-3.5 text-apple-cyan" />
             <span>
               {hoveredSignal.eventType === 'ENTRY' 
-                ? `Signal Entry: ${hoveredSignal.side || hoveredSignal.type} #${hoveredSignal.trade_no} @ ${formatPrice(hoveredSignal.entry_price)} (${hoveredSignal.entry_time})`
+                ? `Signal Entry: ${hoveredSignal.side || hoveredSignal.type} #${hoveredSignal.trade_no} @ ${formatPrice(hoveredSignal.entry_price)} (${formatTradeTimeWib(hoveredSignal.entry_time, activeStrategy?.timeframe || timeframe, { suffix: true }) || hoveredSignal.entry_time})`
                 : `Signal Exit: Trade #${hoveredSignal.trade_no} @ ${formatPrice(hoveredSignal.exit_price)} (${formatPercent(hoveredSignal.net_return_pct)}) - ${hoveredSignal.exit_reason || 'Exit Rule'}`
               }
             </span>
@@ -1837,7 +1837,7 @@ export default function TradingChart({
                         {formatPrice(activeTrade.entry_price)}
                       </div>
                       <div className="text-[10px] text-apple-muted truncate">
-                        {String(activeTrade.entry_time).substring(0, 10)}
+                        {formatTradeTimeWib(activeTrade.entry_time, activeStrategy?.timeframe || timeframe, { suffix: true }) || String(activeTrade.entry_time).substring(0, 10)}
                       </div>
                     </div>
 
@@ -1851,7 +1851,7 @@ export default function TradingChart({
                       <div className="text-[10px] text-apple-muted truncate">
                         {isTradeRunning(activeTrade)
                           ? 'Live Position'
-                          : String(activeTrade.exit_time).substring(0, 10)}
+                          : (formatTradeTimeWib(activeTrade.exit_time, activeStrategy?.timeframe || timeframe, { suffix: true }) || String(activeTrade.exit_time).substring(0, 10))}
                       </div>
                     </div>
 

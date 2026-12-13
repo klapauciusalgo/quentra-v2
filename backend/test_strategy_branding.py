@@ -18,11 +18,12 @@ EXPECTED_NAMES = {
     "pippo-4h-original": "Orvane",
     "pippo-4h-original-vt": "Orvane VT",
     "pure-macro-weekly-ma55": "Mavora",
+    "b48-1h-breakout-runner": "B48 Runner",
 }
 
 
 # Experimental strategies that only exist on BTC.
-BTC_ONLY = {"pippo-30m-alpha-short", "pippo-30m-alpha-v2"}
+BTC_ONLY = {"pippo-30m-alpha-short", "pippo-30m-alpha-v2", "b48-1h-breakout-runner"}
 
 
 def test_branding_catalog_is_complete_and_stable():

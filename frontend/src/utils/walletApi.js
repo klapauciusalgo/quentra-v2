@@ -7,6 +7,7 @@ async function call(path, { method = 'GET', body } = {}) {
   const res = await fetch(`${API_BASE}/api/wallet${path}`, {
     method,
     credentials: 'include',
+    cache: 'no-store',
     headers: body ? { 'Content-Type': 'application/json' } : undefined,
     body: body ? JSON.stringify(body) : undefined,
   });
@@ -23,6 +24,7 @@ async function call(path, { method = 'GET', body } = {}) {
 export const walletConfig = () => call('/config');
 export const walletMe = (verify = false) => call(`/me${verify ? '?verify=true' : ''}`);
 export const walletLogout = () => call('/logout', { method: 'POST' });
+export const walletLogoutAll = () => call('/logout-all', { method: 'POST' });
 export const revokeAgent = () => call('/agent/revoke', { method: 'POST' });
 
 /** Step 1: connect + sign the sign-in message. Returns the signed-in address. */

@@ -14,6 +14,7 @@ import json
 import asyncio
 import logging
 import re
+import threading
 import time
 from datetime import datetime
 from contextlib import asynccontextmanager
@@ -28,7 +29,8 @@ from binance_ws import binance_manager
 from pixel_floor import floor_engine
 from catalog_storage import effective_catalog_path
 from strategy_branding import apply_catalog_branding, apply_strategy_branding
-from trade_excursion import load_candles, strategy_excursions
+import candle_store
+from trade_excursion import strategy_excursions
 from entitlements import (
     has_pro_access,
     redact_floor_state,
@@ -165,6 +167,56 @@ def _backfill_trailing_klines(
     )
     return merged
 
+def _persist_candles(symbol: str, timeframe: str, df, stored_last) -> None:
+    """Write the history to runtime/candles when it gained bars (start-up backfill)."""
+    try:
+        if df is not None and len(df) and "timestamp" in df.columns and int(df["timestamp"].iloc[-1]) != stored_last:
+            candle_store.save(symbol, timeframe, df)
+    except Exception as exc:
+        logger.warning("Could not persist %s %s candles: %s", symbol, timeframe, exc)
+
+
+_CANDLE_SAVE_LOCK = threading.Lock()
+_CANDLE_SAVE_PENDING: set = set()
+
+
+def _save_candles_later(symbol: str, timeframe: str) -> None:
+    """Persist the in-memory history in a worker thread (one write in flight per series)."""
+    key = (symbol, timeframe)
+    with _CANDLE_SAVE_LOCK:
+        if key in _CANDLE_SAVE_PENDING:
+            return
+        _CANDLE_SAVE_PENDING.add(key)
+
+    def run():
+        try:
+            dfs = PARQUET_DFS_ETH if symbol == "ETHUSDT" else PARQUET_DFS
+            df = dfs.get(timeframe)
+            if df is not None:
+                candle_store.save(symbol, timeframe, df)
+        except Exception as exc:
+            logger.warning("Could not persist %s %s candles: %s", symbol, timeframe, exc)
+        finally:
+            with _CANDLE_SAVE_LOCK:
+                _CANDLE_SAVE_PENDING.discard(key)
+
+    threading.Thread(target=run, name=f"candles-{symbol}-{timeframe}", daemon=True).start()
+
+
+def record_closed_candle(symbol: str, timeframe: str, candle: dict) -> None:
+    """Add a closed live bar to the in-memory history and persist it, so every
+    consumer (trade MAE/MFE, charts, restarts) sees bars closed after start-up."""
+    sym, tf = symbol.upper(), timeframe.lower()
+    dfs = PARQUET_DFS_ETH if sym == "ETHUSDT" else PARQUET_DFS
+    tss = PARQUET_TIMESTAMPS_ETH if sym == "ETHUSDT" else PARQUET_TIMESTAMPS
+    updated = candle_store.append_closed(dfs.get(tf), candle)
+    if updated is None:
+        return
+    dfs[tf] = updated
+    tss[tf] = (updated["timestamp"] // 1000).values
+    _save_candles_later(sym, tf)
+
+
 def load_data_into_memory():
     global KLINES_CACHE, KLINES_CACHE_ETH, STRATEGIES_CATALOG, STRATEGIES_MAP, STRATEGIES_CATALOG_ETH, STRATEGIES_MAP_ETH
     global PARQUET_DFS, PARQUET_TIMESTAMPS, PARQUET_DFS_ETH, PARQUET_TIMESTAMPS_ETH
@@ -180,8 +232,9 @@ def load_data_into_memory():
             p = os.path.join(analysis_dir, f"BTCUSDT_{tf}.parquet")
         if os.path.exists(p):
             try:
-                df = pd.read_parquet(p)
-                
+                df = candle_store.load("BTCUSDT", tf, p)
+                stored_last = int(df["timestamp"].iloc[-1]) if "timestamp" in df.columns and len(df) else None
+
                 # Auto-backfill all missing trailing closed bars from Binance REST API.
                 try:
                     from binance_ws import fetch_binance_klines_rest
@@ -195,6 +248,7 @@ def load_data_into_memory():
                     logger.debug(f"Backfill gap skipped for {tf}: {ex_bf}")
 
                 PARQUET_DFS[tf] = df
+                _persist_candles("BTCUSDT", tf, df, stored_last)
                 if "timestamp" in df.columns:
                     PARQUET_TIMESTAMPS[tf] = (df["timestamp"] // 1000).values
                 elif "time" in df.columns:
@@ -247,8 +301,9 @@ def load_data_into_memory():
         p = os.path.join(DATA_DIR, f"ETHUSDT_{tf}.parquet")
         if os.path.exists(p):
             try:
-                df_eth = pd.read_parquet(p)
-                
+                df_eth = candle_store.load("ETHUSDT", tf, p)
+                stored_last = int(df_eth["timestamp"].iloc[-1]) if "timestamp" in df_eth.columns and len(df_eth) else None
+
                 # Auto-backfill all missing trailing closed bars from Binance REST API for ETH.
                 try:
                     from binance_ws import fetch_binance_klines_rest
@@ -262,6 +317,7 @@ def load_data_into_memory():
                     logger.debug(f"ETH backfill gap skipped for {tf}: {ex_bf}")
 
                 PARQUET_DFS_ETH[tf] = df_eth
+                _persist_candles("ETHUSDT", tf, df_eth, stored_last)
                 if "timestamp" in df_eth.columns:
                     PARQUET_TIMESTAMPS_ETH[tf] = (df_eth["timestamp"] // 1000).values
                 elif "time" in df_eth.columns:
@@ -391,6 +447,11 @@ def update_live_kline_cache(symbol: str, timeframe: str, candle: dict):
         candles.append(item)
         candles.sort(key=lambda c: int(c.get("time", 0)))
     target_cache[tf] = _recalculate_cache_mas(candles[-5000:])
+    if candle.get("is_closed"):
+        try:
+            record_closed_candle(sym, tf, candle)
+        except Exception as exc:
+            logger.error("Could not record closed %s %s candle: %s", sym, tf, exc)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -438,6 +499,27 @@ app = FastAPI(title="Quentra API", version="1.0.0", lifespan=lifespan)
 # Strategy catalogs carry full trade logs (~2 MB JSON); gzip cuts them ~10x.
 from fastapi.middleware.gzip import GZipMiddleware
 app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    """Browser hardening. Framing is refused everywhere: a framed page could
+    trick a user into approving wallet signatures (clickjacking)."""
+    response = await call_next(request)
+    h = response.headers
+    h.setdefault("X-Frame-Options", "DENY")
+    h.setdefault("Content-Security-Policy", "frame-ancestors 'none'; base-uri 'self'; object-src 'none'")
+    h.setdefault("X-Content-Type-Options", "nosniff")
+    h.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
+    h.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
+    # Session-bound answers (sign-in state, plan, balances) must never be
+    # served from a browser or proxy cache.
+    if request.url.path.startswith("/api/wallet"):
+        h.setdefault("Cache-Control", "no-store")
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "").split(",")[0].strip()
+    if proto == "https":
+        h.setdefault("Strict-Transport-Security", "max-age=31536000")
+    return response
 
 # Wallet sign-in + Hyperliquid agent approval (local SQLite, no Supabase).
 from wallet_api import router as wallet_router
@@ -831,15 +913,45 @@ if LOCAL_ADMIN_MODE:
     logger.warning("QUENTRA_LOCAL_ADMIN=1: auth disabled, every request is treated as an active Pro admin")
 
 
-async def request_verified_user(request: Request) -> Any | None:
-    """Return the signed-in user, or None.
+def wallet_user(address: str, plan: str = "regular") -> dict:
+    """A signed-in wallet. Every signed-in wallet gets the full data view
+    (trade prices, live tickets); ``plan`` ('regular' | 'pro', stored per wallet)
+    additionally decides who sees the strategy thesis and execution parameters."""
+    return {
+        "id": address,
+        "address": address,
+        "plan": plan,
+        "subscription_status": "active",
+        "app_metadata": {"plan": "pro", "subscription_status": "active", "auth": "wallet", "wallet_plan": plan},
+    }
 
-    Only the local admin mode signs users in for now; without it every request
-    is anonymous (free tier). Fails closed.
+
+async def request_can_view_rules(request: Request) -> bool:
+    """Strategy thesis + execution parameters: Pro plan only."""
+    user = await request_verified_user(request)
+    if user is None:
+        return False
+    return LOCAL_ADMIN_MODE or user.get("plan") == "pro"
+
+
+async def request_verified_user(request: Request) -> Any | None:
+    """Return the signed-in user, or None (anonymous, free tier). Fails closed.
+
+    Users sign in with their wallet (EIP-4361, see wallet_api); the session is an
+    httpOnly cookie. QUENTRA_LOCAL_ADMIN=1 bypasses this for local development.
     """
     if LOCAL_ADMIN_MODE:
         return LOCAL_ADMIN_USER
-    return None
+    try:
+        from wallet_api import session_address
+        address = session_address(request)
+    except Exception as exc:  # unreadable session store -> anonymous
+        logger.warning("Wallet session lookup failed: %s", exc)
+        return None
+    if not address:
+        return None
+    from wallet_api import store as wallet_store
+    return wallet_user(address, wallet_store().plan(address))
 
 
 async def request_has_authenticated_user(request: Request) -> bool:
@@ -856,11 +968,12 @@ async def request_has_pro_access(request: Request) -> bool:
 async def list_strategies(request: Request, symbol: str = Query(default="BTCUSDT", description="Symbol: BTCUSDT, ETHUSDT")):
     sym = symbol.upper()
     is_pro = await request_has_pro_access(request)
+    rules = await request_can_view_rules(request)
     target_catalog = STRATEGIES_CATALOG_ETH if sym == "ETHUSDT" else STRATEGIES_CATALOG
     # Building and serialising the full catalog (~2 MB with trade logs) takes
     # seconds; doing it on the event loop stalled the radar, feed and
     # WebSocket for every other client. Run it in a worker thread.
-    body = await asyncio.to_thread(_strategy_list_json, target_catalog, sym, is_pro)
+    body = await asyncio.to_thread(_strategy_list_json, target_catalog, sym, is_pro, rules)
     return Response(content=body, media_type="application/json")
 
 
@@ -870,7 +983,7 @@ def _json_default(value):
     return str(value)
 
 
-def _strategy_list_json(target_catalog, sym: str, is_pro: bool) -> bytes:
+def _strategy_list_json(target_catalog, sym: str, is_pro: bool, rules: bool | None = None) -> bytes:
     summaries = []
     for s in target_catalog:
         enriched = enrich_strategy_with_live(s, symbol=sym)
@@ -899,7 +1012,7 @@ def _strategy_list_json(target_catalog, sym: str, is_pro: bool) -> bytes:
             "active_ticket": enriched.get("active_ticket", None),
             "experimental": bool(enriched.get("experimental", False)),
         }
-        summaries.append(redact_strategy_payload(summary, is_pro=is_pro))
+        summaries.append(redact_strategy_payload(summary, is_pro=is_pro, can_view_rules=rules))
     return json.dumps(summaries, allow_nan=False, default=_json_default, separators=(",", ":")).encode()
 
 @app.get("/api/strategies/{strategy_id}")
@@ -914,19 +1027,35 @@ async def get_strategy_detail(
         raise HTTPException(status_code=404, detail=f"Strategy '{strategy_id}' not found for symbol {sym}")
     strategy = enrich_strategy_with_live(target_map[strategy_id], symbol=sym)
     is_pro = await request_has_pro_access(request)
-    return redact_strategy_payload(strategy, is_pro=is_pro)
+    return redact_strategy_payload(strategy, is_pro=is_pro, can_view_rules=await request_can_view_rules(request))
 
 _EXCURSION_CACHE: dict = {}
 _EXCURSION_CANDLES: dict = {}
 
 
 def _excursion_candles(sym: str):
-    path = os.path.join(DATA_DIR, f"{sym}_30m.parquet")
-    mtime = os.path.getmtime(path)
+    """Closed 30m bars for MAE/MFE: the in-memory history (snapshot + backfill +
+    every bar closed since start-up) plus any closed bar still only in the live
+    chart cache. Never the static file on disk, which stops at its snapshot date."""
+    import numpy as np
+
+    base = (PARQUET_DFS_ETH if sym == "ETHUSDT" else PARQUET_DFS).get("30m")
+    live = candle_store.closed_rows((KLINES_CACHE_ETH if sym == "ETHUSDT" else KLINES_CACHE).get("30m") or [],
+                                    "30m", int(time.time() * 1000))
+    last = int(base["timestamp"].iloc[-1]) if base is not None and len(base) else -1
+    extra = [r for r in live if r["timestamp"] > last]
+    version = (sym, len(base) if base is not None else 0, last, len(extra), extra[-1]["timestamp"] if extra else 0)
     cached = _EXCURSION_CANDLES.get(sym)
-    if not cached or cached[0] != mtime:
-        cached = (mtime, load_candles(path))
-        _EXCURSION_CANDLES[sym] = cached
+    if cached and cached[0] == version:
+        return cached
+    frames = [f for f in (base[["timestamp", "high", "low", "close"]] if base is not None else None,
+                          pd.DataFrame(extra) if extra else None) if f is not None and len(f)]
+    df = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame(columns=["timestamp", "high", "low", "close"])
+    df = df.sort_values("timestamp").drop_duplicates("timestamp", keep="last")
+    candles = (df["timestamp"].to_numpy(np.int64), df["high"].to_numpy(float),
+               df["low"].to_numpy(float), df["close"].to_numpy(float))
+    cached = (version, candles)
+    _EXCURSION_CANDLES[sym] = cached
     return cached
 
 
@@ -1174,6 +1303,7 @@ async def get_hyperliquid_portfolio(
     """
     import wallet_api
     from hyperliquid_info import HyperliquidError, normalize_address
+    import portfolio_report
     from portfolio_report import PERIODS, build_report, month_bounds
 
     network = wallet_api.network()
@@ -1186,7 +1316,7 @@ async def get_hyperliquid_portfolio(
     if period not in PERIODS:
         raise HTTPException(status_code=422, detail="period must be day, week, month or allTime")
     now_ms = int(time.time() * 1000)
-    current_month = datetime.utcfromtimestamp(now_ms / 1000).strftime("%Y-%m")
+    current_month = datetime.fromtimestamp(now_ms / 1000, tz=portfolio_report.WIB).strftime("%Y-%m")
     month = month or current_month
     if not _MONTH_RE.match(month) or month > current_month:
         raise HTTPException(status_code=422, detail="month must be YYYY-MM and not in the future")
@@ -1365,6 +1495,7 @@ _PREVIEWS = {
     "a-terminal": "option_A_terminal.html", "b-terminal": "option_B_terminal.html", "c-terminal": "option_C_terminal.html",
     "m1": "option_M1.html", "m2": "option_M2.html", "m3": "option_M3.html",
     "portfolio-a": "portfolio_A.html", "portfolio-b": "portfolio_B.html",
+    "pro-lock": "pro_lock.html",
 }
 
 

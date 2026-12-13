@@ -202,7 +202,8 @@ export function StrategyDetailCard({
     (s) => s.strategy_id === activeStrat?.id || s.id === activeStrat?.id
   );
   const isInPosition = isProUser && !!activeSignal;
-  const stratRules = getStrategyExecutionRules(activeStrat, isProUser);
+  // Rule texts come from the execution parameters: Pro plan only.
+  const stratRules = getStrategyExecutionRules(activeStrat, isProUser && activeStrat?.entitlements?.strategy_rules !== false);
 
   return (
     <div className="apple-glass rounded-3xl p-5 md:p-6 grid grid-cols-1 lg:grid-cols-12 gap-6">

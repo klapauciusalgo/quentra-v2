@@ -12,7 +12,7 @@ function cellStyle(day, maxAbs) {
 }
 
 /**
- * Daily PnL calendar (UTC days). `daily` maps 'YYYY-MM' -> { days: [...] }.
+ * Daily PnL calendar (WIB / UTC+7 days). `daily` maps 'YYYY-MM' -> { days: [...] }.
  * Day PnL = realized PnL − fees + funding; unrealized moves are not attributed.
  */
 export default function DailyPnlCalendar({ daily, months: allowedMonths, onNeedMonth, initialMonth }) {
@@ -36,7 +36,7 @@ export default function DailyPnlCalendar({ daily, months: allowedMonths, onNeedM
   return (
     <Card
       title="Daily PnL"
-      note="Realized PnL − fees + funding, per UTC day"
+      note="Realized PnL − fees + funding, per WIB (UTC+7) day"
       className="lg:col-span-2"
       action={(
         <div className="flex items-center gap-1">

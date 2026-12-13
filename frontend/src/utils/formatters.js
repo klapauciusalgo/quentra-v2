@@ -1,3 +1,4 @@
+import { formatWib } from './chartTime.js';
 // Number, Currency & Time Formatters for Quentra
 
 export function formatPrice(val) {
@@ -27,8 +28,7 @@ export function formatNumber(val, decimals = 0) {
 export function formatDateTime(ts) {
   if (!ts) return '-';
   try {
-    const d = new Date(ts);
-    return d.toISOString().replace('T', ' ').substring(0, 19);
+    return formatWib(ts, { seconds: true, suffix: true }) || String(ts);
   } catch (e) {
     return String(ts);
   }

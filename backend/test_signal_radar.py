@@ -146,6 +146,6 @@ def test_tracker_cancel_vs_trigger():
 def test_build_radar_covers_both_assets(engine):
     out = sr.build_radar(engine)
     assert set(out["assets"]) == {"BTCUSDT", "ETHUSDT"}
-    expected = {"BTCUSDT": 13, "ETHUSDT": 11}  # Aurelis V2 and Aurelis Short are BTC only
+    expected = {"BTCUSDT": 14, "ETHUSDT": 11}  # Aurelis V2, Aurelis Short and B48 Runner are BTC only
     for sym, asset in out["assets"].items():
         assert len(asset["entries"]) + len(asset["exits"]) == expected[sym]

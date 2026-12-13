@@ -1,12 +1,86 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { fetchExecution, saveExecutionSettings, saveAlgo, closeAllPositions } from '../../utils/walletApi';
-import { algosForCoin, algoStatus, coinConflict, logTone, validateAlgoEdit } from '../../utils/execution';
+import { AlertTriangle, Check, ChevronDown, Clock, Info, X } from 'lucide-react';
+import { algosForCoin, algoStatus, algoReadiness, automationAlert, coinConflict, logTone, missedRunningTrade, validateAlgoEdit } from '../../utils/execution';
+import { formatTradeTimeWib } from '../../utils/chartTime';
 import { fmtUsd } from '../../utils/portfolio';
 import { Card, Pill, SideTag, Toggle, Segmented, tint, timeAgo } from './ui';
 import { ExperimentalChip } from '../ExperimentalBadge';
 
 const LEVERAGES = [1, 2, 3, 5, 10];
 const SLIPPAGES = [{ value: 50, label: '0.5%' }, { value: 100, label: '1%' }, { value: 200, label: '2%' }];
+
+/** Card-level warning: armed algos that cannot place orders, with the signals they missed. */
+function AutomationAlert({ alert, onEnable, busy }) {
+  const v = '--apple-orange';
+  const shown = alert.missed.slice(0, 3);
+  return (
+    <div role="alert" className="rounded-2xl p-3 mb-3 border" style={{ background: tint(v, 10), borderColor: tint(v, 28) }}>
+      <div className="flex gap-2.5">
+        <AlertTriangle className="w-4 h-4 mt-0.5 shrink-0" style={{ color: `var(${v})` }} aria-hidden="true" />
+        <div className="min-w-0 flex-1">
+          <p className="text-[13px] font-semibold text-apple-text leading-snug">{alert.title}</p>
+          <p className="text-[11px] text-apple-muted mt-0.5">{alert.body}</p>
+          {shown.length > 0 && (
+            <ul className="mt-2 space-y-1">
+              {shown.map((m) => (
+                <li key={m.id} className="flex gap-2 text-[11px] leading-snug">
+                  <span className="w-1.5 h-1.5 rounded-full mt-1.5 shrink-0" style={{ background: `var(${v})` }} aria-hidden="true" />
+                  <span className="flex-1 min-w-0 text-apple-text">{m.coin && <b className="font-semibold">{m.coin} · </b>}{m.detail.replace(/: automated trading is off.*$/, '')}</span>
+                  <span className="text-apple-dim whitespace-nowrap">{timeAgo(Date.now() - m.created_at * 1000)}</span>
+                </li>
+              ))}
+              {alert.missed.length > shown.length && (
+                <li className="text-[11px] text-apple-dim pl-3.5">+{alert.missed.length - shown.length} more in the execution log</li>
+              )}
+            </ul>
+          )}
+          {alert.action === 'enable' && (
+            <button type="button" onClick={onEnable} disabled={busy}
+              className="mt-2.5 rounded-full px-3.5 min-h-[32px] text-[12px] font-semibold text-white cursor-pointer disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-apple-blue"
+              style={{ background: 'var(--apple-blue)' }}>
+              {busy ? 'Turning on…' : 'Turn on automated trading'}
+            </button>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+const CHECK_TONE = { ok: '--apple-green', fail: '--apple-red', wait: '--apple-orange' };
+
+/** Why an enabled algo will or will not place its next order. */
+function ReadinessChecklist({ readiness }) {
+  return (
+    <ul className="mt-2 rounded-2xl p-2.5 space-y-1.5" style={{ background: tint('--apple-muted', 7) }} aria-label="Readiness checklist">
+      {readiness.checks.map((c) => {
+        const kind = c.ok ? 'ok' : c.wait ? 'wait' : 'fail';
+        const Icon = c.ok ? Check : c.wait ? Clock : X;
+        return (
+          <li key={c.id} className="flex gap-2 text-[11px] leading-snug">
+            <span className="w-4 h-4 rounded-full grid place-items-center shrink-0" style={{ background: tint(CHECK_TONE[kind], 16) }}>
+              <Icon className="w-2.5 h-2.5" strokeWidth={3} style={{ color: `var(${CHECK_TONE[kind]})` }} aria-hidden="true" />
+            </span>
+            <span className="min-w-0">
+              <span className={c.ok ? 'text-apple-muted' : 'text-apple-text font-medium'}>{c.label}</span>
+              <span className="sr-only">{c.ok ? ' (passed)' : c.wait ? ' (waiting)' : ' (failed)'}</span>
+              {!c.ok && c.hint && <span className="block text-apple-dim">{c.hint}</span>}
+            </span>
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
+/** Status pill for a row, made from the readiness state. */
+function rowStatus(a, tradingOn, readiness) {
+  if (a.position || readiness.state === 'off' || readiness.state === 'ready') return algoStatus(a, tradingOn);
+  if (readiness.blocker?.id === 'trading') return { label: 'Armed · trading off', tone: 'orange' };
+  if (readiness.state === 'waiting') return { label: `Waiting · ${a.coin} slot busy`, tone: 'orange' };
+  return { label: 'Not ready', tone: 'red' };
+}
 
 function AlgoEditor({ algo, maxLeverage, minPosition, onSave, onCancel, busy }) {
   const [alloc, setAlloc] = useState(algo.alloc_usd || minPosition);
@@ -55,6 +129,7 @@ export default function LiveAutomationCard({ network, onAlgos, refreshKey = 0 })
   const [editing, setEditing] = useState(null);
   const [busy, setBusy] = useState(null);
   const [error, setError] = useState(null);
+  const [checking, setChecking] = useState(null);
 
   const apply = useCallback((data) => { setSnap(data); onAlgos?.(data.algos); }, [onAlgos]);
   const load = useCallback(() => fetchExecution().then(apply).catch((e) => setError(e.message)), [apply]);
@@ -79,6 +154,7 @@ export default function LiveAutomationCard({ network, onAlgos, refreshKey = 0 })
   const rows = algosForCoin(snap.algos, coin);
   const enabledCount = snap.algos.filter((a) => a.enabled).length;
   const netLabel = network === 'mainnet' ? 'Hyperliquid' : 'Hyperliquid testnet';
+  const alert = automationAlert(snap);
 
   const toggleTrading = (on) => {
     if (on && !window.confirm(`Turn on automated trading? Enabled algos will place real orders on ${netLabel} with the budgets you set.`)) return;
@@ -92,6 +168,8 @@ export default function LiveAutomationCard({ network, onAlgos, refreshKey = 0 })
 
   return (
     <Card title="Automation" note={`${enabledCount} algo${enabledCount === 1 ? '' : 's'} armed · 1 long + 1 short per coin`}>
+      {alert && <AutomationAlert alert={alert} busy={busy === 'trading'} onEnable={() => toggleTrading(true)} />}
+
       {/* master switch */}
       <div className="flex items-center gap-3 rounded-2xl px-3 py-3 mb-3"
         style={{ background: tint(tradingOn ? '--apple-green' : '--apple-muted', tradingOn ? 10 : 8) }}>
@@ -125,7 +203,10 @@ export default function LiveAutomationCard({ network, onAlgos, refreshKey = 0 })
       <ul className="max-h-[460px] overflow-y-auto -mx-1 px-1 divide-y divide-black/[0.05] dark:divide-white/[0.06]">
         {rows.map((a) => {
           const id = `${a.strategy_id}:${a.coin}`;
-          const st = algoStatus(a, tradingOn);
+          const readiness = algoReadiness(a, snap);
+          const st = rowStatus(a, tradingOn, readiness);
+          const open = checking === id;
+          const joinsNext = missedRunningTrade(a);
           const clash = !a.enabled && coinConflict(snap.algos, a.coin, a.strategy_id, a.direction);
           return (
             <li key={id} className="py-2.5">
@@ -138,7 +219,17 @@ export default function LiveAutomationCard({ network, onAlgos, refreshKey = 0 })
                     {a.experimental && <ExperimentalChip size="xs" />}
                   </div>
                   <div className="flex items-center gap-1.5 mt-1 flex-wrap">
-                    <Pill tone={st.tone}>{st.label}</Pill>
+                    {a.enabled ? (
+                      <button type="button" onClick={() => setChecking(open ? null : id)} aria-expanded={open}
+                        title="Show what this algo needs to place orders"
+                        className="inline-flex items-center rounded-full cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-apple-blue">
+                        <Pill tone={st.tone}>
+                          <span className="inline-flex items-center gap-0.5">{st.label}
+                            <ChevronDown className={`w-3 h-3 transition-transform ${open ? 'rotate-180' : ''}`} aria-hidden="true" />
+                          </span>
+                        </Pill>
+                      </button>
+                    ) : <Pill tone={st.tone}>{st.label}</Pill>}
                     {a.enabled && <span className="text-[11px] text-apple-dim font-mono">{fmtUsd(a.alloc_usd, { digits: 0 })} × {a.leverage}</span>}
                     {a.position?.sl_px && <span className="text-[11px] text-apple-dim font-mono">SL {fmtUsd(a.position.sl_px)}</span>}
                     {clash && <span className="text-[11px] text-apple-dim">{clash.name} runs {a.coin} {a.direction === 'SHORT' ? 'short' : 'long'}</span>}
@@ -151,6 +242,16 @@ export default function LiveAutomationCard({ network, onAlgos, refreshKey = 0 })
                 <Toggle checked={a.enabled} label={`Allow ${a.name} to trade ${a.coin}`} disabled={Boolean(clash) || busy === `algo:${a.strategy_id}`}
                   onChange={(on) => toggleAlgo(a, on)} />
               </div>
+              {joinsNext && (
+                <p className="flex gap-1.5 mt-1.5 text-[11px] text-apple-muted leading-snug">
+                  <Info className="w-3.5 h-3.5 mt-px shrink-0 text-apple-blue" aria-hidden="true" />
+                  <span>
+                    {a.name} has been in a {a.direction === 'SHORT' ? 'short' : 'long'} since {formatTradeTimeWib(a.engine_entry_time, a.timeframe, { suffix: true })} that
+                    Quentra did not open for you. It joins at the next entry, never mid-trade.
+                  </span>
+                </p>
+              )}
+              {open && <ReadinessChecklist readiness={readiness} />}
               {editing === id && (
                 <AlgoEditor algo={a} maxLeverage={snap.max_leverage} minPosition={snap.min_position_usd || 100} busy={busy === `algo:${a.strategy_id}`} onCancel={() => setEditing(null)}
                   onSave={async (alloc, lev) => {

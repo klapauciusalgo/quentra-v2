@@ -67,7 +67,7 @@ def sign_in_message(*, domain: str, origin: str, address: str, chain_id: int, no
     expires = issued + SIGN_IN_TTL
     text = (
         f"{domain} wants you to sign in with your Ethereum account:\n"
-        f"{address}\n\n"
+        f"{checksum_address(address)}\n\n"
         "Sign in to Quentra. This does not send a transaction and costs no gas.\n\n"
         f"URI: {origin}\n"
         "Version: 1\n"
@@ -77,6 +77,15 @@ def sign_in_message(*, domain: str, origin: str, address: str, chain_id: int, no
         f"Expiration Time: {_iso(expires)}"
     )
     return text, expires
+
+
+def checksum_address(address: str) -> str:
+    """EIP-55 form (EIP-4361 requires it; wallets flag lower-case sign-in messages)."""
+    try:
+        from eth_utils import to_checksum_address
+    except ImportError:  # pragma: no cover - eth-account ships eth-utils
+        return address
+    return to_checksum_address(address)
 
 
 def recover_personal_sign(message: str, signature: str) -> str:

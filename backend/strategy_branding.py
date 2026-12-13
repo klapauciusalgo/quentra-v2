@@ -53,6 +53,12 @@ STRATEGY_BRANDING: dict[str, dict[str, str]] = {
         "subtitle": "30M Early-Bear Breakdown · BTC",
         "philosophy": "Short only while the bear market is young.",
     },
+    "b48-1h-breakout-runner": {
+        "name": "B48 Runner",
+        "short_name": "B48 Runner",
+        "subtitle": "1H 48-Hour Breakout · Vol-Sized · BTC",
+        "philosophy": "Ride the breakout, size for the storm.",
+    },
     "pippo-30m-scalp": {
         "name": "Tessara",
         "short_name": "Tessara",

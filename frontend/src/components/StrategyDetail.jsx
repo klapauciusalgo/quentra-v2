@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { formatPrice, formatPercent, formatDateTime, playRetroSound } from '../utils/formatters';
+import { formatTradeTimeWib } from '../utils/chartTime';
 import strategiesData from '../data/strategiesData.json';
 import strategiesDataEth from '../data/strategiesData_eth.json';
 import { stripLiveState } from '../utils/catalogUtils';
@@ -23,7 +24,7 @@ import {
 } from 'lucide-react';
 import { ExperimentalChip, ExperimentalNotice } from './ExperimentalBadge';
 import AlgoVsBtcVisualizer from './AlgoVsBtcVisualizer';
-import ProOnlyOverlay from './ProOnlyOverlay';
+import { LockedParameters, LockedThesis, ProTag } from './LockedRules';
 import { buildYoyComparison, toggleCompare, MAX_COMPARE_ALGOS } from '../utils/yoyCompare';
 import MonthlyPerformance from './MonthlyPerformance';
 import TradeDrawdownPanel from './TradeDrawdownPanel';
@@ -54,6 +55,9 @@ export default function StrategyDetail({
     strategy?.entitlements?.strategy_logic === true
       && strategy?.entitlements?.execution_parameters === true
   );
+  // Strategy thesis + execution parameters: Pro plan only (older payloads
+  // without the flag fall back to the signed-in check).
+  const canViewRules = strategy?.entitlements?.strategy_rules ?? canRenderRestricted;
 
   // Keyboard accessibility: ESC key closes modal
   useEffect(() => {
@@ -394,66 +398,49 @@ export default function StrategyDetail({
                   </div>
 
                   {/* Quantitative Rationale & Logic */}
-                  <div className="apple-glass-card rounded-2xl p-5 space-y-2.5">
+                  <div className="apple-glass-card rounded-2xl p-5 space-y-3">
                     <div className="text-xs font-semibold text-apple-blue flex items-center gap-1.5 uppercase tracking-wider">
                       <FileText className="w-4 h-4" />
                       <span>Strategy Logic & Thesis</span>
+                      {!canViewRules && <ProTag className="ml-auto" />}
                     </div>
-                    <ProOnlyOverlay
-                      locked={!canRenderRestricted}
-                      description="Unlock the strategy thesis and proprietary multi-timeframe logic."
-                    >
-                      {canRenderRestricted ? (
-                        <>
-                          <p className="text-xs md:text-sm text-apple-text leading-relaxed">
-                            {strategy.logic_summary}
-                          </p>
-                          <div className="text-xs text-apple-muted leading-relaxed pt-1">
-                            <span className="text-apple-text font-medium">Recommended Profile:</span> {strategy.recommended_for}
-                          </div>
-                        </>
-                      ) : (
-                        <>
-                          <p className="text-xs md:text-sm text-apple-text leading-relaxed">
-                            Proprietary multi-timeframe strategy thesis and market-structure rationale.
-                          </p>
-                          <div className="text-xs text-apple-muted leading-relaxed pt-1">
-                            <span className="text-apple-text font-medium">Recommended Profile:</span> Pro access required.
-                          </div>
-                        </>
-                      )}
-                    </ProOnlyOverlay>
+                    {canViewRules ? (
+                      <>
+                        <p className="text-xs md:text-sm text-apple-text leading-relaxed">
+                          {strategy.logic_summary}
+                        </p>
+                        <div className="text-xs text-apple-muted leading-relaxed pt-1">
+                          <span className="text-apple-text font-medium">Recommended Profile:</span> {strategy.recommended_for}
+                        </div>
+                      </>
+                    ) : (
+                      <LockedThesis />
+                    )}
                   </div>
 
                   {/* Exact Parameter Matrix */}
-                  <div className="apple-glass-card rounded-2xl p-5 space-y-3.5">
+                  <div className="apple-glass-card rounded-2xl p-5 space-y-3">
                     <div className="text-xs font-semibold text-apple-orange flex items-center gap-1.5 uppercase tracking-wider">
                       <Sliders className="w-4 h-4" />
                       <span>Execution Parameters & Mathematical Rules</span>
+                      {!canViewRules && <ProTag className="ml-auto" />}
                     </div>
-
-                    <ProOnlyOverlay
-                      locked={!canRenderRestricted}
-                      description="Exact parameters and mathematical execution rules are reserved for Pro users."
-                    >
+                    {canViewRules ? (
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-                        {canRenderRestricted ? Object.entries(params).map(([key, val]) => (
+                        {Object.entries(params).map(([key, val]) => (
                           <div key={key} className="flex items-center justify-between border-b border-black/[0.04] dark:border-white/[0.04] pb-2">
                             <span className="text-apple-dim uppercase text-[11px]">
                               {key.replace(/_/g, ' ')}
                             </span>
-                            <span className="text-apple-text font-semibold font-mono tabular-nums text-right max-w-[260px] truncate">
+                            <span className="text-apple-text font-semibold font-mono tabular-nums text-right max-w-[260px] truncate" title={String(val)}>
                               {String(val)}
                             </span>
                           </div>
-                        )) : ['Entry confirmation', 'Regime filter', 'Risk model', 'Exit rules'].map((label) => (
-                          <div key={label} className="flex items-center justify-between border-b border-black/[0.04] dark:border-white/[0.04] pb-2">
-                            <span className="text-apple-dim uppercase text-[11px]">{label}</span>
-                            <span className="text-apple-text font-semibold font-mono tabular-nums text-right">PROTECTED</span>
-                          </div>
                         ))}
                       </div>
-                    </ProOnlyOverlay>
+                    ) : (
+                      <LockedParameters parameters={params} locked={strategy?.locked_parameters || []} />
+                    )}
                   </div>
                 </div>
               )}
@@ -720,8 +707,8 @@ export default function StrategyDetail({
                         <tr>
                           <th className="px-2.5 py-3">#</th>
                           <th className="px-2.5 py-3 text-center">Side</th>
-                          <th className="px-2.5 py-3 whitespace-nowrap">Entry Time</th>
-                          <th className="px-2.5 py-3 whitespace-nowrap">Exit Time</th>
+                          <th className="px-2.5 py-3 whitespace-nowrap" title="Candle close at which the algo entered, in WIB (UTC+7)">Entry Time <span className="text-apple-dim font-normal">WIB</span></th>
+                          <th className="px-2.5 py-3 whitespace-nowrap" title="Candle close at which the trade was closed, in WIB (UTC+7)">Exit Time <span className="text-apple-dim font-normal">WIB</span></th>
                           <th className="px-2.5 py-3 text-right whitespace-nowrap">Entry Price</th>
                           <th className="px-2.5 py-3 text-right whitespace-nowrap">Exit Price</th>
                           <th className="px-2.5 py-3 text-right whitespace-nowrap">Net Return</th>
@@ -747,11 +734,11 @@ export default function StrategyDetail({
                                 </span>
                               </td>
                               <td className="px-2.5 py-3 font-mono text-apple-muted text-[11px] whitespace-nowrap">
-                                {String(t.entry_time).substring(0, 16).replace('T', ' ')}
+                                {formatTradeTimeWib(t.entry_time, t.timeframe || strategy?.timeframe) || String(t.entry_time).substring(0, 16)}
                               </td>
                               <td className="px-2.5 py-3 font-mono text-apple-muted text-[11px] whitespace-nowrap">
                                 {t.exit_time && !String(t.exit_time).includes('RUNNING')
-                                  ? String(t.exit_time).substring(0, 16).replace('T', ' ')
+                                  ? (formatTradeTimeWib(t.exit_time, t.timeframe || strategy?.timeframe) || String(t.exit_time).substring(0, 16))
                                   : <span className="text-apple-cyan font-semibold">Running</span>}
                               </td>
                               <td className="px-2.5 py-3 text-right font-mono tabular-nums text-apple-text">

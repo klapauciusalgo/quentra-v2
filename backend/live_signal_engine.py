@@ -673,6 +673,19 @@ def compute_swings_arr(high_arr: np.ndarray, low_arr: np.ndarray, len_p: int):
     btm[idx[is_btm]] = ll[is_btm]
     return top, btm
 
+def donchian_levels(values: np.ndarray, length: int, use_max: bool) -> tuple[Optional[float], Optional[float]]:
+    """Channel level for the last closed candle and for the one before it.
+
+    Each level is the max (or min) of the ``length`` candles before that
+    candle, the candle itself excluded. Returns (None, None) without history.
+    """
+    values = np.asarray(values, dtype=float)
+    if len(values) < length + 2:
+        return None, None
+    agg = np.max if use_max else np.min
+    return float(agg(values[-length - 1:-1])), float(agg(values[-length - 2:-2]))
+
+
 def standardize_candle_df(df: pd.DataFrame) -> pd.DataFrame:
     """Ensure candle dataframe has consistent time, timestamp, datetime, and MA columns."""
     if df is None or df.empty:
@@ -972,6 +985,39 @@ def create_strategy_catalog(symbol: str = "BTCUSDT") -> Dict[str, StrategyModel]
             if key == "pippo-30m-alpha":
                 ordered["pippo-30m-alpha-v2"] = v2
         catalog = ordered
+
+    if sym == "BTCUSDT":
+        # Breakout Runner B48 (BTC only, cursor-btc docs/b48_rules.md): 1H close
+        # crossing the 48-hour high (Donchian, current candle excluded) with the
+        # Aurelis V2 regime + 30-day momentum gate. Normal mode exits on a close
+        # crossing the 168-hour low; strong-bull mode on daily close < SMA50.
+        # No take profit; size = min(1, 55% / 30-day vol), fixed at entry.
+        catalog["b48-1h-breakout-runner"] = StrategyModel(
+            strat_id="b48-1h-breakout-runner",
+            name="B48 Runner",
+            tf="1h",
+            direction="LONG",
+            config={
+                "entry": "donchian",
+                "entry_hours": 48,
+                "floor_hours": 168,
+                "sl_pct": 0.05,
+                "be_pct": 0.025,
+                "tp_pct": 0.0,
+                "regime": "4h_sma111_and_1h_ema50",
+                "mom30_min": -0.10,
+                "vol_target": 0.55,
+                "vol_lookback_days": 30,
+                "strong_bull": {
+                    "mom_lookback_days": 90,
+                    "mom_min": 0.20,
+                    "sl_pct": 0.15,
+                    "be_pct": 0.0,
+                    "exit": "daily_sma50",
+                },
+            },
+            symbol=sym,
+        )
 
     if sym == "BTCUSDT":
         # Experimental, BTC only (research/aurelis-short-2026-12): mirrored Aurelis
@@ -1970,6 +2016,19 @@ class LiveSignalEngine:
         else:
             model.regime_ok = True
 
+        if cfg.get("entry") == "donchian":
+            # Level the NEXT candle must cross: extremes of the last N closed candles.
+            ent_n, ex_n = int(cfg.get("entry_hours", 48)), int(cfg.get("floor_hours", 168))
+            hh = float(np.max(highs[-ent_n:])) if n >= ent_n else float(highs[-1])
+            ll = float(np.min(lows[-ex_n:])) if n >= ex_n else float(lows[-1])
+            model.entry_swing_level = model.major_swing_level = round(hh, 2)
+            model.exit_swing_level = round(ll, 2)
+            model.entry_confluence_ok = model.exit_confluence_ok = True
+            model.next_entry_trigger = round(hh, 2)
+            model.structural_floor = round(ll, 2)
+            model.distance_to_trigger_pct = round(((hh - curr_p) / curr_p) * 100.0, 2) if curr_p > 0 else 0.0
+            return
+
         # Determine trigger levels
         if model.direction == "LONG":
             model.next_entry_trigger = round(last_top_ent, 2)
@@ -2439,7 +2498,12 @@ class LiveSignalEngine:
                 entry_triggered = False
                 trigger_level = model.next_entry_trigger
 
-                if model.direction == "LONG":
+                if model.config.get("entry") == "donchian":
+                    # Close crosses the 48h high (each candle against its own prior-N-candle level).
+                    lvl, prev_lvl = donchian_levels(highs, int(model.config.get("entry_hours", 48)), True)
+                    if lvl is not None and curr_close > lvl and prev_close <= prev_lvl and model.regime_ok:
+                        entry_triggered = True
+                elif model.direction == "LONG":
                     # Breakout: close crosses above entry swing top and regime is bullish
                     if curr_close > trigger_level and prev_close <= trigger_level and model.regime_ok and model.entry_confluence_ok:
                         entry_triggered = True
@@ -2474,6 +2538,10 @@ class LiveSignalEngine:
                     # Strong-bull trades ignore the structural floor.
                     struct_exit = self._strong_bull_exit_due(model)
                     exit_reason = "Daily_SMA50_Exit"
+                elif model.config.get("entry") == "donchian":
+                    # Normal mode: close crosses below the 168h low.
+                    fl, prev_fl = donchian_levels(lows, int(model.config.get("floor_hours", 168)), False)
+                    struct_exit = fl is not None and curr_close < fl and prev_close >= prev_fl
                 elif model.direction == "LONG":
                     # Long structural exit: candle close breaks below exit swing floor
                     if curr_close < floor_level and prev_close >= floor_level and model.exit_confluence_ok:
@@ -2607,7 +2675,7 @@ class LiveSignalEngine:
             "breakeven_trigger_pct": (round(be_pct * 100, 1) if model.direction == "LONG" else -round(be_pct * 100, 1)) if be_pct > 0 else 0.0,
             "take_profit": model.target_tp,
             "take_profit_pct": round(tp_pct * 100, 1) if model.direction == "LONG" else -round(tp_pct * 100, 1),
-            "risk_reward_ratio": f"{round(tp_pct / sl_pct, 2)}x" if sl_pct > 0 else "Regime-managed",
+            "risk_reward_ratio": f"{round(tp_pct / sl_pct, 2)}x" if sl_pct > 0 and tp_pct > 0 else "Regime-managed",
             "partial_take_profit": round(entry_p * (1.0 + float(cfg.get("partial_tp", 0.0)) if model.direction == "LONG" else 1.0 - float(cfg.get("partial_tp", 0.0))), 2) if cfg.get("partial_tp", 0.0) else None,
             "partial_position_pct": round(float(cfg.get("partial_weight", 0.0)) * 100.0, 2) if cfg.get("partial_weight", 0.0) else 0.0,
             "partial_taken": False,
@@ -3547,7 +3615,7 @@ class LiveSignalEngine:
             "breakeven_trigger_pct": round(be_pct * 100, 1) if model.direction == "LONG" else -round(be_pct * 100, 1),
             "take_profit": round((model.next_entry_trigger or curr_p) * (1.0 + tp_pct if model.direction == "LONG" else 1.0 - tp_pct), 2),
             "take_profit_pct": round(tp_pct * 100, 1) if model.direction == "LONG" else -round(tp_pct * 100, 1),
-            "risk_reward_ratio": f"{round(tp_pct / sl_pct, 2)}x" if sl_pct > 0 else "Regime-managed",
+            "risk_reward_ratio": f"{round(tp_pct / sl_pct, 2)}x" if sl_pct > 0 and tp_pct > 0 else "Regime-managed",
             "timestamp": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
             "contributing_agents": ["quant", "trader", "informan"],
             "status": "ACTIVE_WATCH",

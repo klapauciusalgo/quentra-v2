@@ -7,6 +7,7 @@ POST /api/wallet/execution/close-all  kill switch: trading off + flatten Quentra
 """
 from __future__ import annotations
 
+import time
 from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Request
@@ -15,6 +16,8 @@ from pydantic import BaseModel, Field
 import wallet_api
 from execution_store import ExecutionStore
 from executor import MIN_POSITION_USD, COINS, MAX_LEVERAGE, Executor, execution_enabled
+
+MISSED_WINDOW_S = 7 * 24 * 3600  # missed signals shown in the Automation card
 
 router = APIRouter(prefix="/api/wallet/execution", tags=["execution"])
 
@@ -50,7 +53,8 @@ def algo_catalog() -> list[dict]:
     for sym, coin in COINS.items():
         for sid, m in live_signal_engine.get_models(sym).items():
             out.append({"strategy_id": sid, "coin": coin, "name": m.name, "timeframe": m.timeframe, "direction": m.direction,
-                        "experimental": bool(m.config.get("experimental")), "engine_status": m.position_status})
+                        "experimental": bool(m.config.get("experimental")), "engine_status": m.position_status,
+                        "engine_entry_time": m.entry_time if m.position_status == "OPEN" else None})
     return out
 
 
@@ -82,6 +86,7 @@ def _snapshot(address: str, net: str) -> dict:
     agent = wallet_api.store().active_agent(address, net)
     return {"network": net, "execution_available": execution_enabled(net), "agent_active": agent is not None,
             "settings": st.settings(address, net), "algos": algos, "log": st.recent_log(address, net, 25),
+            "missed": st.missed_signals(address, net, time.time() - MISSED_WINDOW_S),
             "max_leverage": MAX_LEVERAGE, "min_position_usd": MIN_POSITION_USD}
 
 

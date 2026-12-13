@@ -321,3 +321,42 @@ def test_partial_leaving_a_dust_remainder_closes_in_full(env):
     assert len(market) == 1 and market[0][3] == 0.002 and market[0][4] is True
     assert store.open_position(ADDR, "testnet", "pippo-30m-alpha", "BTC") is None
     assert "closed in full" in store.recent_log(ADDR, "testnet")[0]["detail"]
+
+
+
+def test_signals_missed_while_trading_off_are_logged_once(env):
+    exe, store, ex = env
+    store.set_settings(ADDR, "testnet", trading_enabled=False)
+    run(exe.handle(entry()))
+    run(exe.handle(entry()))  # re-broadcast of the same signal
+    assert not [c for c in ex.calls if c[0] == "market"]
+    skips = [r for r in store.recent_log(ADDR, "testnet") if r["action"] == "skip"]
+    assert len(skips) == 1 and not skips[0]["ok"]
+    assert "long entry @ $50,000.00 not executed: automated trading is off" in skips[0]["detail"]
+    assert skips[0]["data"]["reason"] == "trading_off" and skips[0]["data"]["kind"] == "NEW_SIGNAL"
+    missed = store.missed_signals(ADDR, "testnet", since=0)
+    assert [m["id"] for m in missed] == [skips[0]["id"]]
+
+
+def test_exit_while_trading_off_is_logged_only_with_a_position(env):
+    exe, store, ex = env
+    run(exe.handle(entry()))  # opens while on
+    store.set_settings(ADDR, "testnet", trading_enabled=False)
+    ev = {"type": "SIGNAL_EXIT", "asset": "BTCUSDT", "event_time": iso(NOW - 30), "strategy_id": "pippo-30m-alpha",
+          "trade": {"exit_reason": "Structure_Exit"}}
+    run(exe.handle(ev))
+    assert store.open_position(ADDR, "testnet", "pippo-30m-alpha", "BTC") is not None  # nothing closed
+    skip = store.recent_log(ADDR, "testnet")[0]
+    assert skip["action"] == "skip" and "exit not executed" in skip["detail"]
+    # a different algo with no position: its exit is not worth a log line
+    store.set_algo(ADDR, "testnet", "pippo-1h-enhanced", "BTC", enabled=True, alloc_usd=100, leverage=1)
+    n = len(store.recent_log(ADDR, "testnet", 100))
+    run(exe.handle({**ev, "strategy_id": "pippo-1h-enhanced"}))
+    assert len(store.recent_log(ADDR, "testnet", 100)) == n
+
+
+def test_stale_signals_are_not_reported_as_missed(env):
+    exe, store, ex = env
+    store.set_settings(ADDR, "testnet", trading_enabled=False)
+    run(exe.handle(entry(age=3600)))
+    assert store.missed_signals(ADDR, "testnet", since=0) == []

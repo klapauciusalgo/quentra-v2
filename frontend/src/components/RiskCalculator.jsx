@@ -86,8 +86,11 @@ export default function RiskCalculator({
   const fallbackCatalog = stripLiveState(isEth ? strategiesDataEth : strategiesData);
   const stratList = strategies && strategies.length > 0 ? strategies : fallbackCatalog;
   const activeStrat = stratList.find((s) => s.id === selectedStrategyId) || stratList[0] || {};
+  // Uses the strategy's hard stop (an execution parameter), so it follows the
+  // Pro plan like the parameters themselves.
   const hasProExecution = activeStrat?.entitlements?.strategy_logic === true
-    && activeStrat?.entitlements?.execution_parameters === true;
+    && activeStrat?.entitlements?.execution_parameters === true
+    && activeStrat?.entitlements?.strategy_rules !== false;
   const isLong = activeStrat?.type !== 'SHORT';
   const trades = hasProExecution ? (activeStrat?.trades || []) : [];
   const hardStopPct = hasProExecution ? getHardStopPct(activeStrat) : 0;
@@ -231,7 +234,7 @@ export default function RiskCalculator({
               Leverage & Liquidation Safety Architecture
             </h3>
             <p className="text-xs text-apple-muted mt-0.5">
-              Strategy-specific risk simulation is protected until backend Pro entitlement is verified.
+              Strategy-specific leverage and liquidation simulation is part of Quentra Pro.
             </p>
           </div>
         </div>

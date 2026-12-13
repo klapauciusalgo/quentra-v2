@@ -10,6 +10,7 @@ import DailyPnlCalendar from './DailyPnlCalendar';
 import PositionsCard from './PositionsCard';
 import AutomationCard from './AutomationCard';
 import LiveAutomationCard from './LiveAutomationCard';
+import { DISPLAY_TZ } from '../../utils/chartTime';
 import MarketPanel from './MarketPanel';
 import OrderPanel from './OrderPanel';
 import OpenOrdersCard from './OpenOrdersCard';
@@ -95,7 +96,7 @@ function StatusBanner({ isDemo, connected, live }) {
         </span>
         <span className="text-apple-text font-semibold">Live</span>
         <span className="text-apple-muted">
-          updated {new Date(live.updatedAt).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+          updated {new Date(live.updatedAt).toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23', timeZone: DISPLAY_TZ })} WIB
         </span>
         <button type="button" onClick={live.reload} disabled={live.loading} aria-label="Refresh now"
           className="ml-1 rounded-full px-2 py-0.5 text-apple-blue font-semibold hover:bg-black/[0.05] dark:hover:bg-white/[0.08] disabled:opacity-50 cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-apple-blue">

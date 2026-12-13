@@ -16,6 +16,7 @@ const EXPECTED_NAMES = {
   'pippo-4h-original': 'Orvane',
   'pippo-4h-original-vt': 'Orvane VT',
   'pure-macro-weekly-ma55': 'Mavora',
+  'b48-1h-breakout-runner': 'B48 Runner',
 };
 
 test('strategy branding covers every catalog strategy', () => {

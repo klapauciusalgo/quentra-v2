@@ -122,6 +122,16 @@ class ExecutionStore:
                 (network, strategy_id, coin)).fetchall()
         return [dict(r) for r in rows]
 
+    def idle_subscribers(self, network: str, strategy_id: str, coin: str) -> list[dict]:
+        """Wallets that enabled this algo but have the master switch off: signals reach them but place no orders."""
+        with self._conn() as c:
+            rows = c.execute(
+                "SELECT a.* FROM algo_settings a LEFT JOIN exec_settings s ON s.address = a.address AND s.network = a.network "
+                "WHERE a.network = ? AND a.strategy_id = ? AND a.coin = ? AND a.enabled = 1 AND a.alloc_usd > 0 "
+                "AND COALESCE(s.trading_enabled, 0) = 0",
+                (network, strategy_id, coin)).fetchall()
+        return [dict(r) for r in rows]
+
     # ----------------------------------------------------------- positions
     def open_position(self, address: str, network: str, strategy_id: str, coin: str) -> Optional[dict]:
         with self._conn() as c:
@@ -168,6 +178,14 @@ class ExecutionStore:
         with self._lock, self._conn() as c:
             c.execute("INSERT INTO exec_log (address, network, strategy_id, coin, action, ok, detail, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                       (address, network, strategy_id, coin, action, int(ok), detail, json.dumps(data) if data else None, time.time()))
+
+    def missed_signals(self, address: str, network: str, since: float, limit: int = 10) -> list[dict]:
+        """Algo signals this wallet did not act on because automated trading was off (newest first)."""
+        with self._conn() as c:
+            rows = c.execute("SELECT * FROM exec_log WHERE address = ? AND network = ? AND action = 'skip' AND created_at >= ? "
+                             "AND data LIKE '%\"reason\": \"trading_off\"%' ORDER BY id DESC LIMIT ?",
+                             (address, network, since, limit)).fetchall()
+        return [dict(r, ok=bool(r["ok"]), data=json.loads(r["data"]) if r["data"] else None) for r in rows]
 
     def recent_log(self, address: str, network: str, limit: int = 30) -> list[dict]:
         with self._conn() as c:

@@ -38,6 +38,7 @@ Platform trading kuantitatif dan visualisasi sinyal Bitcoin (**BTCUSDT**) yang m
      6. **Mavora (`pure-macro-weekly-ma55`)**: Regime siklus mingguan. BTC: LONG saat weekly close >= MA55, SHORT di bawahnya. ETH: long-only (cash di bawah MA55).
      7. **Orvane (`pippo-4h-original`)**: SMC klasik Pine Script v5 di 4H, entry 5-bar BOS di atas SMA 111, exit bearish CHoCH, hard stop 15%, target +75%.
      8. **Orvane VT (`pippo-4h-original-vt`)**: Sinyal identik Orvane; ukuran posisi saat entry = min(1, 40% / volatilitas tahunan 30 hari) untuk drawdown lebih dangkal.
+     9. **B48 Runner (`b48-1h-breakout-runner`, BTC saja)**: Close 1H menembus high tertinggi 48 jam sebelumnya (Donchian, crossing) dengan regime 4H SMA 111 & 1H EMA 50 dan filter momentum 30 hari ≥ −10%. Ukuran posisi = min(1, 55% / volatilitas 30 hari), tanpa leverage. Normal: stop 5%, breakeven di +2,5%, exit saat close 1H menembus low 168 jam. Strong (daily ≥ SMA200 & return 90 hari > 20%): stop 15%, exit saat daily close < SMA50. Tanpa take profit. Aturan lengkap: `cursor-btc/docs/b48_rules.md`.
    - **Short Strategies** (aktif hanya saat weekly close < MA55):
      1. **Noxara (`pippo-30m-short-v2-a`)**: Breakdown 32-bar + filter 4H < SMA 111, fast breakeven 1.5%, TP 12%, hard stop 5%.
      2. **Velora (`pippo-30m-short-v2-b`)**: Entry 28-bar lebih cepat, fast breakeven 2.5%, TP 20%, hard stop 5%.

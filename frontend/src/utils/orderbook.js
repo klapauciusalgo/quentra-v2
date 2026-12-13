@@ -1,3 +1,4 @@
+import { formatWib } from './chartTime.js';
 // Pure helpers for the Hyperliquid order book / trades feed (no React, no DOM).
 //
 // Wire formats (verified against wss://api.hyperliquid-testnet.xyz/ws):
@@ -175,10 +176,7 @@ export function fmtBookSz(sz, decimals = 4) {
   return sz.toLocaleString('en-US', { minimumFractionDigits: decimals, maximumFractionDigits: decimals });
 }
 
-/** Local wall-clock HH:MM:SS. */
+/** WIB (UTC+7) wall-clock HH:MM:SS. */
 export function fmtTradeTime(ms) {
-  const d = new Date(ms);
-  if (Number.isNaN(d.getTime())) return '—';
-  const p = (n) => String(n).padStart(2, '0');
-  return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  return formatWib(Number(ms), { seconds: true, date: false }) || '—';
 }

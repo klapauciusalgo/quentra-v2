@@ -32,6 +32,7 @@ import strategiesData from './data/strategiesData.json';
 import strategiesDataEth from './data/strategiesData_eth.json';
 import { AuthProvider, useAuth } from './context/AuthContext';
 import AuthModal from './components/AuthModal';
+import UpgradeModal from './components/UpgradeModal';
 import NotFoundPage from './components/NotFoundPage';
 import Footer from './components/Footer';
 
@@ -1017,6 +1018,14 @@ function TradingApp() {
     setIsDetailOpen(true);
   };
 
+  // Header search: select the algo (chart, ticket) and open its detail view.
+  const handleOpenAlgoFromSearch = (stratId) => {
+    if (!stratId) return;
+    selectedStrategyRef.current = stratId;
+    handleSelectStrategy(stratId);
+    handleOpenDetail(stratId);
+  };
+
   // Focus an algo from the notification bell, switching asset when needed.
   const handleFocusAlgo = (strategyId, asset) => {
     if (!strategyId) return;
@@ -1142,6 +1151,9 @@ function TradingApp() {
         onGoToLanding={handleGoToLanding}
         selectedAsset={selectedAsset}
         onSelectAsset={handleSelectAsset}
+        strategies={strategies}
+        selectedStrategyId={selectedStrategyId}
+        onOpenAlgo={handleOpenAlgoFromSearch}
       />
 
       {/* Real-time Signal Alert Dynamic Banner */}
@@ -1345,6 +1357,7 @@ function TradingApp() {
 
       {/* Auth Modal for Re-Authentication or Session Expiration */}
       <AuthModal onSuccess={(target) => handleEnterDashboard(target)} />
+      <UpgradeModal />
 
     </div>
   );

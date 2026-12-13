@@ -427,19 +427,44 @@ def redact_broadcast_message(message: Mapping[str, Any]) -> dict[str, Any] | Non
     return result
 
 
-def redact_strategy_payload(strategy: Mapping[str, Any], is_pro: bool) -> dict[str, Any]:
-    """Return a response-safe strategy copy for the caller's entitlement."""
+# Parameters anyone may see: they describe the product, not the edge.
+PUBLIC_PARAMETER_KEYS = ("timeframe", "commission")
+
+
+def _lock_rules(result: dict) -> None:
+    """Strip the strategy thesis and parameter values, keeping only the names of
+    the locked parameters (the Overview tab shows them with a lock)."""
+    params = result.get("parameters") or {}
+    result["locked_parameters"] = [k for k in params if k not in PUBLIC_PARAMETER_KEYS]
+    result["parameters"] = {k: params[k] for k in PUBLIC_PARAMETER_KEYS if k in params}
+    result.pop("logic_summary", None)
+    result.pop("recommended_for", None)
+
+
+def redact_strategy_payload(strategy: Mapping[str, Any], is_pro: bool, can_view_rules: bool | None = None) -> dict[str, Any]:
+    """Return a response-safe strategy copy for the caller's entitlement.
+
+    Two levels:
+    * ``is_pro`` (any signed-in wallet): trade prices, markers, live tickets.
+    * ``can_view_rules`` (Pro plan): the strategy thesis and execution
+      parameters. Defaults to ``is_pro``.
+    """
+    rules = bool(is_pro) if can_view_rules is None else bool(is_pro and can_view_rules)
     result = deepcopy(dict(strategy))
     result["entitlements"] = {
         "strategy_logic": bool(is_pro),
         "execution_parameters": bool(is_pro),
+        "strategy_rules": rules,
     }
 
     if is_pro:
         result.pop("restricted_content", None)
+        if not rules:
+            _lock_rules(result)
         return result
 
-    for restricted_key in ("logic_summary", "recommended_for", "parameters", "active_ticket", "markers"):
+    _lock_rules(result)
+    for restricted_key in ("active_ticket", "markers"):
         result.pop(restricted_key, None)
     result["trades"] = _redact_trades(result.get("trades"))
     result["has_active_signal"] = False

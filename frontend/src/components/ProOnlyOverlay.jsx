@@ -1,16 +1,14 @@
 import React from 'react';
 import { ArrowUpRight, LockKeyhole } from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
 
 export default function ProOnlyOverlay({
   locked = true,
   children,
   description = 'Unlock the strategy thesis and proprietary execution rules.',
 }) {
-  const handleUpgrade = () => {
-    if (typeof window === 'undefined') return;
-    window.history.pushState({ viewMode: 'not-found' }, '', '/billing');
-    window.dispatchEvent(new PopStateEvent('popstate'));
-  };
+  const { openUpgrade } = useAuth();
+  const handleUpgrade = () => openUpgrade();
 
   return (
     <div className={`relative overflow-hidden rounded-2xl ${locked ? 'min-h-[128px]' : ''}`}>

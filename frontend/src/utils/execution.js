@@ -46,3 +46,77 @@ export function validateAlgoEdit({ alloc_usd: alloc, leverage }, maxLeverage = 1
   if (alloc * leverage < minPosition) return `Position size (budget × leverage) must be at least $${minPosition}`;
   return null;
 }
+
+// --------------------------------------------------------------- readiness
+
+const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
+
+/**
+ * What must hold for an enabled algo to place orders, as a checklist.
+ * Each item: { id, ok, label, hint }. `wait` items do not block, they delay.
+ */
+export function algoChecks(algo, snap) {
+  const min = snap?.min_position_usd || 100;
+  const size = (algo.alloc_usd || 0) * (algo.leverage || 1);
+  const holder = (snap?.algos || []).find((o) => o.coin === algo.coin && o.strategy_id !== algo.strategy_id && o.position);
+  return [
+    { id: 'platform', ok: Boolean(snap?.execution_available), label: 'Execution available',
+      hint: `Automated execution is not enabled on ${snap?.network || 'this network'} yet.` },
+    { id: 'agent', ok: Boolean(snap?.agent_active), label: 'Trading agent approved', hint: 'Approve the trading agent in the wallet card.' },
+    { id: 'trading', ok: Boolean(snap?.settings?.trading_enabled), label: 'Automated trading on',
+      hint: 'Turn on Automated trading at the top of this card.' },
+    { id: 'size', ok: size >= min, label: `Position size at least $${min}`,
+      hint: `Budget × leverage is $${size.toFixed(0)}. Edit the algo to raise it.` },
+    { id: 'slot', ok: !holder, wait: true, label: `${algo.coin} slot free`,
+      hint: holder ? `${holder.name} holds a ${algo.coin} position; entries are skipped until it closes.` : '' },
+  ];
+}
+
+/**
+ * state: 'off' (not enabled) | 'ready' | 'waiting' (only a wait item fails) | 'blocked'.
+ * blocker: the first failing check, the one to fix first.
+ */
+export function algoReadiness(algo, snap) {
+  const checks = algoChecks(algo, snap);
+  if (!algo.enabled) return { state: 'off', checks, blocker: null };
+  const failed = checks.filter((c) => !c.ok);
+  const hard = failed.find((c) => !c.wait);
+  if (hard) return { state: 'blocked', checks, blocker: hard };
+  if (failed.length) return { state: 'waiting', checks, blocker: failed[0] };
+  return { state: 'ready', checks, blocker: null };
+}
+
+/** The algo is in a trade Quentra did not open for this account (it joins at the next entry). */
+export const missedRunningTrade = (algo) => Boolean(algo.enabled && algo.engine_status === 'OPEN' && algo.engine_entry_time && !algo.position);
+
+/**
+ * Card-level warning when armed algos cannot trade, or null.
+ * action: 'enable' when one click on the master switch fixes it.
+ */
+export function automationAlert(snap) {
+  const armed = (snap?.algos || []).filter((a) => a.enabled);
+  if (!armed.length) return null;
+  const n = armed.length;
+  const missed = snap?.missed || [];
+  if (!snap.execution_available) {
+    return { tone: 'orange', title: `Automated execution is not available on ${snap.network || 'this network'} yet`,
+      body: `${plural(n, 'algo')} armed, but no orders can be placed.`, action: null, missed };
+  }
+  if (!snap.agent_active) {
+    return { tone: 'orange', title: `${plural(n, 'algo')} armed, but the trading agent is not approved`,
+      body: 'Approve the agent in the wallet card so Quentra can place orders.', action: null, missed };
+  }
+  if (!snap.settings?.trading_enabled) {
+    return {
+      tone: 'orange',
+      title: `${plural(n, 'algo')} armed, but automated trading is off`,
+      body: missed.length
+        ? `${plural(missed.length, 'signal')} missed in the last 7 days. No orders are placed until you turn it on.`
+        : 'Signals still arrive, but no orders are placed until you turn it on.',
+      action: 'enable',
+      missed,
+    };
+  }
+  return null;
+}
+

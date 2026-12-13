@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { getProvider, shortAddress, walletErrorMessage, walletStage } from '../../utils/wallet';
 import { walletConfig, walletMe, walletLogout, revokeAgent, signInWithWallet, approveAgent } from '../../utils/walletApi';
+import { useAuth } from '../../context/AuthContext';
 import { Card, Pill, tint } from './ui';
+import { DISPLAY_TZ } from '../../utils/chartTime';
 
 const CAN = ['Open and close perp positions for your enabled algos', 'Place and move stop-loss / take-profit orders'];
 const CANNOT = ['Withdraw or transfer your funds', 'Access your wallet or its private key'];
@@ -75,6 +77,12 @@ export default function WalletConnectCard({ onSession }) {
   const [busy, setBusy] = useState(null);
   const [error, setError] = useState(null);
   const provider = getProvider();
+  const auth = useAuth();
+  // Disconnecting the wallet signs out of the terminal (outside local admin mode).
+  const disconnect = async () => {
+    if (auth.isLocalAdmin) { await walletLogout(); await refresh(); return; }
+    await auth.logout();
+  };
 
   const refresh = useCallback(async (verify = false) => {
     const data = await walletMe(verify);
@@ -121,7 +129,7 @@ export default function WalletConnectCard({ onSession }) {
             </div>
             <div className="text-[11px] text-apple-muted mt-0.5 font-mono truncate">
               Wallet {shortAddress(me.address)} · Agent {shortAddress(agent.agent_address)}
-              {agent.valid_until ? ` · valid until ${new Date(agent.valid_until).toLocaleDateString('en-US', { day: 'numeric', month: 'short', year: 'numeric' })}` : ''}
+              {agent.valid_until ? ` · valid until ${new Date(agent.valid_until).toLocaleDateString('en-US', { day: 'numeric', month: 'short', year: 'numeric', timeZone: DISPLAY_TZ })}` : ''}
             </div>
           </div>
           <div className="flex gap-2 w-full sm:w-auto [&>*]:flex-1 sm:[&>*]:flex-none">
@@ -129,13 +137,13 @@ export default function WalletConnectCard({ onSession }) {
               if (!window.confirm('Remove Quentra’s trading access? Your algos will stop placing orders for this wallet.')) return;
               await revokeAgent(); await refresh();
             })}>Revoke access</Btn>
-            <Btn tone="secondary" busy={busy === 'logout'} onClick={() => run('logout', async () => { await walletLogout(); await refresh(); })}>Disconnect</Btn>
+            <Btn tone="secondary" busy={busy === 'logout'} onClick={() => run('logout', disconnect)}>Disconnect</Btn>
           </div>
         </div>
         <p className="text-[11px] text-apple-dim mt-2.5">Choose which algos may trade, and their budgets, in the Automation panel. Nothing trades until you switch automated trading on.</p>
         {agent.valid_until && agent.valid_until - Date.now() < 14 * 86_400_000 && (
           <p role="status" className="text-[12px] text-apple-orange mt-2">
-            Your agent approval expires {new Date(agent.valid_until).toLocaleDateString('en-US', { day: 'numeric', month: 'short' })}.
+            Your agent approval expires {new Date(agent.valid_until).toLocaleDateString('en-US', { day: 'numeric', month: 'short', timeZone: DISPLAY_TZ })}.
             Approve again before then, or automated orders will stop.
           </p>
         )}
@@ -169,7 +177,7 @@ export default function WalletConnectCard({ onSession }) {
         )}
         {stage === 'connect' && (
           <Btn busy={busy === 'connect'} disabled={unavailable} onClick={() => run('connect', async () => {
-            await signInWithWallet(provider); await refresh();
+            await signInWithWallet(provider); await refresh(); await auth.refreshSession();
           })}>Connect wallet</Btn>
         )}
         {stage === 'approve' && (
@@ -178,7 +186,7 @@ export default function WalletConnectCard({ onSession }) {
               await approveAgent(provider, me.address); await refresh(true);
             })}>Approve trading agent</Btn>
             <span className="text-[12px] text-apple-muted font-mono">{shortAddress(me.address)}</span>
-            <Btn tone="secondary" busy={busy === 'logout'} onClick={() => run('logout', async () => { await walletLogout(); await refresh(); })}>Disconnect</Btn>
+            <Btn tone="secondary" busy={busy === 'logout'} onClick={() => run('logout', disconnect)}>Disconnect</Btn>
           </>
         )}
         {stage !== 'no-wallet' && (

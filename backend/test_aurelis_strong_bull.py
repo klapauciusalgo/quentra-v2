@@ -30,7 +30,7 @@ def test_aurelis_runs_v2_config_on_both_assets():
         assert cfg["be_pct"] == (0.025 if sym == "ETHUSDT" else 0.03)
         assert cfg["strong_bull"] == {"mom_lookback_days": 90, "mom_min": 0.20, "sl_pct": 0.15, "be_pct": 0.0, "exit": "daily_sma50"}
         users = [k for k, m in create_strategy_catalog(sym).items() if m.config.get("strong_bull")]
-        assert users == ([AUR, "pippo-30m-alpha-v2"] if sym == "BTCUSDT" else [AUR])
+        assert users == ([AUR, "pippo-30m-alpha-v2", "b48-1h-breakout-runner"] if sym == "BTCUSDT" else [AUR])
 
 
 def test_entry_in_strong_bull_uses_wide_stop_and_no_breakeven(engine):

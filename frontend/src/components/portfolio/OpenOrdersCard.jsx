@@ -5,6 +5,7 @@ import { fmtSize } from '../../utils/positions';
 import { orderKindLabel, tradeErrorText } from '../../utils/orders';
 import { getOpenOrders, cancelOrder, cancelAllOrders } from '../../utils/walletApi';
 import { Card, Pill, SideTag, tint } from './ui';
+import { DISPLAY_TZ } from '../../utils/chartTime';
 
 const REFRESH_MS = 10_000;
 const fmtPx = (v) => (v ? fmtUsd(v, { digits: v >= 1 ? 2 : 4 }) : '—');
@@ -13,7 +14,7 @@ const KIND_TONE = { limit: 'blue', sl: 'red', tp: 'green' };
 
 const orderPrice = (o) => (o.kind === 'limit' ? o.limit_px : o.trigger_px);
 const filled = (o) => Math.max(0, (Number(o.orig_size) || 0) - (Number(o.size) || 0));
-const fmtTime = (ts) => (ts ? new Date(ts < 1e12 ? ts * 1000 : ts).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—');
+const fmtTime = (ts) => (ts ? new Date(ts < 1e12 ? ts * 1000 : ts).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: DISPLAY_TZ }) + ' WIB' : '—');
 const typeLabel = (o) => `${orderKindLabel(o.kind)}${o.kind === 'limit' && o.tif === 'Alo' ? ' · Post-only' : ''}`;
 
 function SizeCell({ o }) {

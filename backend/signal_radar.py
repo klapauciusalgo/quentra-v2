@@ -108,12 +108,16 @@ def _entry_smc(model, buffers, macro, price) -> dict:
         if detail else
         [{"code": "regime", "label": REGIME_TEXT.get(regime_rule, "Regime filter"), "ok": bool(model.regime_ok)}]
     )
-    conditions = regime_conditions + [
+    donchian = model.config.get("entry") == "donchian"
+    conditions = regime_conditions + ([] if donchian else [
         {"code": "confluence", "label": "Entry swing differs from major swing (structure confluence)",
          "ok": bool(model.entry_confluence_ok)},
-    ]
+    ])
+    needs = f"{tf.upper()} close {'above' if long else 'below'}"
+    if donchian:
+        needs += f" the {int(model.config.get('entry_hours', 48))}-hour high"
     out = {"kind": "breakout" if long else "breakdown", "level": round(level, 2) if level else None,
-           "needs": f"{tf.upper()} close {'above' if long else 'below'}", "conditions": conditions}
+           "needs": needs, "conditions": conditions}
     if not level or not price:
         return out | {"state": "unavailable"}
     prox = _proximity(price, level, long, a)
@@ -214,8 +218,13 @@ def _exit_candidates(model, buffers, macro, price) -> List[dict]:
         if m25 and m50:
             add("force_close", "MA force close", min(m25, m50) * (1 - float(model.config.get("fc_dist", 0.005))),
                 "30M close below", True, True)
+    elif getattr(model, "trade_mode", "normal") == "strong_bull" and model.config.get("strong_bull"):
+        # Strong-bull trades ignore the structural floor and exit on the daily SMA50.
+        add("daily_sma50", "Daily SMA50 exit", macro.get("sma50_1d"), "Daily close below", True, True)
     elif model.structural_floor and model.exit_confluence_ok:
-        add("structure", "Structural exit", model.structural_floor,
+        label = (f"{int(model.config.get('floor_hours', 168))}-hour low exit"
+                 if model.config.get("entry") == "donchian" else "Structural exit")
+        add("structure", label, model.structural_floor,
             f"{tf.upper()} close {'below' if long else 'above'}", True, True)
     return out
 

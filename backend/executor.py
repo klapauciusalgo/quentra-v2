@@ -53,6 +53,15 @@ def execution_enabled(network: str) -> bool:
     return True
 
 
+def _algo_name(strategy_id: str, ticket: dict) -> str:
+    try:
+        from strategy_branding import get_strategy_branding
+        brand = get_strategy_branding(strategy_id) or {}
+    except Exception:  # branding is cosmetic; never block execution on it
+        brand = {}
+    return str(brand.get("name") or ticket.get("strategy_name") or strategy_id)
+
+
 def _event_age_s(event: dict, now: float) -> Optional[float]:
     raw = event.get("event_time")
     if not raw:
@@ -88,6 +97,7 @@ class Executor:
         # One order flow at a time per process: signal handling, reconcile, kill switch and
         # manual actions from the Positions panel all take this lock.
         self.lock = asyncio.Lock()
+        self._idle_seen: set[tuple] = set()  # signals already logged as missed (re-broadcasts are not logged twice)
 
     def exchange(self, net: str) -> HyperliquidExchange:
         if net not in self._exchanges:
@@ -128,10 +138,12 @@ class Executor:
         coin = COINS.get(str(event.get("asset") or ticket.get("asset") or "").upper())
         if not strategy_id or not coin:
             return
+        age = _event_age_s(event, self._clock())
+        if age is None or age <= STALE_AFTER_S:
+            self._log_idle(net, kind, strategy_id, coin, event, ticket)
         subs = self.store.subscribers(net, strategy_id, coin)
         if not subs:
             return
-        age = _event_age_s(event, self._clock())
         for sub in subs:
             addr = sub["address"]
             if age is not None and age > STALE_AFTER_S:
@@ -162,6 +174,38 @@ class Executor:
                 logger.exception("Execution error for %s", addr)
                 self.store.log(addr, net, "error", f"Execution error: {exc.__class__.__name__}: {exc}", ok=False,
                                strategy_id=strategy_id, coin=coin)
+
+    def _log_idle(self, net: str, kind: str, strategy_id: str, coin: str, event: dict, ticket: dict) -> None:
+        """Wallets that armed this algo but left automated trading off get a log line per signal they missed."""
+        idle = self.store.idle_subscribers(net, strategy_id, coin)
+        if not idle:
+            return
+        key = (net, kind, strategy_id, coin, str(ticket.get("entry_time") or ""), str(event.get("event_time") or ""),
+               _f(event.get("new_stop_loss")))
+        if key in self._idle_seen:
+            return
+        if len(self._idle_seen) > 5000:
+            self._idle_seen.clear()
+        self._idle_seen.add(key)
+        name = _algo_name(strategy_id, ticket)
+        side = str(ticket.get("direction") or "").upper()
+        px = _f(ticket.get("entry_price"))
+        for sub in idle:
+            addr = sub["address"]
+            if kind == "NEW_SIGNAL":
+                at = f" @ ${px:,.2f}" if px > 0 else ""
+                detail = f"{name} {side.lower() + ' ' if side else ''}entry{at} not executed: automated trading is off"
+            elif not self.store.open_position(addr, net, strategy_id, coin):
+                continue  # nothing of this algo to manage on this account
+            elif kind == "SIGNAL_EXIT":
+                detail = f"{name} exit not executed: automated trading is off. Your position stays open with its exchange stop"
+            elif kind == "PARTIAL_TAKE_PROFIT":
+                detail = f"{name} partial take-profit not executed: automated trading is off"
+            else:
+                detail = f"{name} stop update not applied: automated trading is off. The exchange stop stays where it was"
+            self.store.log(addr, net, "skip", detail, ok=False, strategy_id=strategy_id, coin=coin,
+                           data={"reason": "trading_off", "kind": kind, "side": side or None, "price": px or None,
+                                 "signal_time": ticket.get("entry_time") or event.get("event_time")})
 
     # -------------------------------------------------------------- actions
     async def _open(self, net: str, sub: dict, coin: str, ticket: dict, key: str, event: dict) -> None:

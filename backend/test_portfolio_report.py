@@ -37,3 +37,14 @@ def test_daily_counts_closed_trades_and_wins():
     assert d["closed_trades"] == 2 and d["winning_trades"] == 1
     assert round(d["days"][0]["pnl"], 6) == round(40 - 0.2 + 1.5, 6)
     assert d["days"][5]["future"] is True
+
+
+def test_daily_buckets_use_wib_days():
+    # 2026-12-01 18:30 UTC = 2026-12-02 01:30 WIB -> lands on Dec 2, not Dec 1.
+    t = 1796149800000
+    fills = [{"time": t, "oid": 9, "dir": "Close Long", "closedPnl": "10", "fee": "0"}]
+    d = daily_pnl("2026-12", fills, [], now_ms=t + DAY)
+    assert d["days"][0]["pnl"] == 0 and d["days"][1]["pnl"] == 10
+    # 2026-11-30 17:30 UTC = 2026-12-01 00:30 WIB -> belongs to December.
+    early = [{"time": 1796059800000, "oid": 10, "dir": "Close Long", "closedPnl": "3", "fee": "0"}]
+    assert daily_pnl("2026-12", early, [], now_ms=t)["days"][0]["pnl"] == 3

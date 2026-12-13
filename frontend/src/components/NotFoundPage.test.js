@@ -34,7 +34,8 @@ test('random paths resolve to the not-found route', () => {
 test('root index alias resolves to the landing route', () => {
   assert.match(appSource, /normalizedPath === '\/index\.html'/);
 });
-test('Upgrade to Pro points to the intentionally unavailable billing route', () => {
-  assert.match(overlaySource, /pushState\(\{ viewMode: 'not-found' \}, '', '\/billing'\)/);
+test('Upgrade to Pro opens the Pro explainer (no billing page yet)', () => {
+  assert.match(overlaySource, /openUpgrade\(\)/);
+  assert.doesNotMatch(overlaySource, /\/billing/);
   assert.match(overlaySource, /aria-label="Upgrade to Pro"/);
 });

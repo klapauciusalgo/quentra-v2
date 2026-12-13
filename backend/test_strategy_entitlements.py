@@ -50,8 +50,11 @@ def test_free_payload_removes_restricted_fields_and_declares_entitlements():
 
     result = redact_strategy_payload(source, is_pro=False)
 
-    for restricted_key in ("logic_summary", "recommended_for", "parameters", "active_ticket", "markers"):
+    for restricted_key in ("logic_summary", "recommended_for", "active_ticket", "markers"):
         assert restricted_key not in result
+    # parameter values are gone; only their names are listed for the locked view
+    assert result["parameters"] == {}
+    assert result["locked_parameters"] == ["entry_swing"]
     assert result["trades"] == [{
         "trade_no": 1,
         "side": "LONG",
@@ -67,6 +70,7 @@ def test_free_payload_removes_restricted_fields_and_declares_entitlements():
     assert result["entitlements"] == {
         "strategy_logic": False,
         "execution_parameters": False,
+        "strategy_rules": False,
     }
     assert result["restricted_content"] == {
         "reason": "pro_only",
@@ -97,6 +101,7 @@ def test_pro_payload_keeps_restricted_fields_and_declares_entitlements():
     assert result["entitlements"] == {
         "strategy_logic": True,
         "execution_parameters": True,
+        "strategy_rules": True,
     }
     assert "restricted_content" not in result
 

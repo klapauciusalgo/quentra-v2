@@ -30,7 +30,13 @@ export function fmtUsdCompact(v) {
   return `${s}$${Math.round(a)}`;
 }
 
-export const monthKey = (d) => `${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}`;
+// Months/days follow WIB (UTC+7), the terminal's display time zone. Dates built
+// with Date.UTC(y, m, 1) stay in the same month after the +7h shift.
+const WIB_MS = 7 * 3600 * 1000;
+export const monthKey = (d) => {
+  const w = new Date(d.getTime() + WIB_MS);
+  return `${w.getUTCFullYear()}-${String(w.getUTCMonth() + 1).padStart(2, '0')}`;
+};
 
 /** Shift a 'YYYY-MM' key by n months. */
 export function shiftMonth(key, n) {

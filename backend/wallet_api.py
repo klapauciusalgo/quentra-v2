@@ -15,13 +15,19 @@ No orders are placed here. The network defaults to testnet
 Cookie-session endpoints reject cross-origin browser requests: the app's CORS
 policy is permissive, so the Origin check plus SameSite=Strict is what keeps
 another site from acting with a user's session.
+
+The same session signs the user in to the whole terminal: the cookie is scoped
+to /api so every API call carries it (main.request_verified_user reads it).
+Sign-in endpoints are rate limited per client IP.
 """
 from __future__ import annotations
 
 import os
 import re
 import secrets
+import threading
 import time
+from collections import deque
 from typing import Any, Optional
 from urllib.parse import urlparse
 
@@ -35,6 +41,10 @@ from hyperliquid_info import normalize_address
 from wallet_store import SESSION_TTL_S, WalletStore
 
 COOKIE = "quentra_wallet"
+COOKIE_PATH = "/api"
+LEGACY_COOKIE_PATH = "/api/wallet"  # sessions issued before the terminal-wide login
+# (requests, seconds) per client IP
+RATE_LIMITS = {"challenge": (20, 60), "verify": (10, 60)}
 PENDING_TTL_S = 15 * 60
 _HEX_SIG = re.compile(r"^0x[0-9a-fA-F]{130}$")
 
@@ -65,6 +75,47 @@ def network() -> str:
 
 
 # ------------------------------------------------------------------ helpers
+_rate_lock = threading.Lock()
+_rate_hits: dict[tuple[str, str], deque] = {}
+
+
+def client_ip(request: Request) -> str:
+    # Behind the Cloudflare tunnel the peer is always localhost; Cloudflare sets
+    # CF-Connecting-IP to the real client (and strips any client-sent copy).
+    ip = request.headers.get("cf-connecting-ip") or ""
+    if not ip and request.client:
+        ip = request.client.host
+    return ip.strip() or "unknown"
+
+
+def rate_limit(request: Request, bucket: str) -> None:
+    limit, window = RATE_LIMITS[bucket]
+    now = time.monotonic()
+    key = (bucket, client_ip(request))
+    with _rate_lock:
+        hits = _rate_hits.setdefault(key, deque())
+        while hits and now - hits[0] > window:
+            hits.popleft()
+        if len(hits) >= limit:
+            retry = int(window - (now - hits[0])) + 1
+            raise HTTPException(status_code=429, detail="Too many sign-in attempts. Wait a minute and try again.",
+                                headers={"Retry-After": str(retry)})
+        hits.append(now)
+        if len(_rate_hits) > 10_000:  # drop idle keys so the table cannot grow without bound
+            for k in [k for k, v in _rate_hits.items() if not v or now - v[-1] > window]:
+                _rate_hits.pop(k, None)
+
+
+def reset_rate_limits() -> None:
+    """Test hook."""
+    with _rate_lock:
+        _rate_hits.clear()
+
+
+def session_token(request: Request) -> Optional[str]:
+    return request.cookies.get(COOKIE)
+
+
 def _host(request: Request) -> str:
     return (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip().lower()
 
@@ -83,7 +134,12 @@ def require_same_origin(request: Request) -> None:
 
 
 def _session_address(request: Request) -> Optional[str]:
-    return store().session_address(request.cookies.get(COOKIE))
+    return store().session_address(session_token(request))
+
+
+def session_address(request: Request) -> Optional[str]:
+    """Signed-in wallet for this request (lower-case), or None."""
+    return _session_address(request)
 
 
 def require_session(request: Request) -> str:
@@ -162,6 +218,7 @@ async def wallet_config():
 @router.post("/challenge")
 async def wallet_challenge(body: ChallengeIn, request: Request):
     require_same_origin(request)
+    rate_limit(request, "challenge")
     try:
         address = normalize_address(body.address)
     except ValueError as exc:
@@ -178,6 +235,7 @@ async def wallet_challenge(body: ChallengeIn, request: Request):
 @router.post("/verify")
 async def wallet_verify(body: VerifyIn, request: Request, response: Response):
     require_same_origin(request)
+    rate_limit(request, "verify")
     _require_signing()
     try:
         address = normalize_address(body.address)
@@ -192,35 +250,55 @@ async def wallet_verify(body: VerifyIn, request: Request, response: Response):
         raise HTTPException(status_code=401, detail=str(exc)) from exc
     if signer != address:
         raise HTTPException(status_code=401, detail="Signature does not match this wallet")
+    # A new sign-in always gets a fresh token (no session fixation); any older
+    # session this browser held is ended.
+    store().delete_session(session_token(request))
     token = store().create_session(address)
+    response.delete_cookie(COOKIE, path=LEGACY_COOKIE_PATH)
     response.set_cookie(COOKIE, token, max_age=SESSION_TTL_S, httponly=True, samesite="strict",
-                        secure=_is_https(request), path="/api/wallet")
+                        secure=_is_https(request), path=COOKIE_PATH)
     return {"address": address}
 
 
 @router.get("/me")
-async def wallet_me(request: Request, verify: bool = False):
+async def wallet_me(request: Request, response: Response, verify: bool = False):
     address = _session_address(request)
     net = network()
     if not address:
-        return {"address": None, "network": net, "agent": None}
+        return {"address": None, "network": net, "agent": None, "plan": None}
+    # Sessions issued before the terminal-wide login had their cookie scoped to
+    # /api/wallet only; re-issue the same token for /api so it covers the app.
+    response.set_cookie(COOKIE, session_token(request), max_age=SESSION_TTL_S, httponly=True, samesite="strict",
+                        secure=_is_https(request), path=COOKIE_PATH)
     agent = store().active_agent(address, net) or store().pending_agent(address, net)
     view = _agent_view(agent)
+    plan = store().plan(address)
     if verify and view and view["status"] == "active":
         # Confirm Hyperliquid still lists the agent (it can be removed from their UI).
         rows = await _hl_post("/info", {"type": "extraAgents", "user": address})
         match = next((r for r in rows or [] if str(r.get("address", "")).lower() == view["agent_address"].lower()), None)
         view["on_chain"] = match is not None
         view["valid_until"] = match.get("validUntil") if match else None
-    return {"address": address, "network": net, "agent": view}
+    return {"address": address, "network": net, "agent": view, "plan": plan}
 
 
 @router.post("/logout")
 async def wallet_logout(request: Request, response: Response):
     require_same_origin(request)
-    store().delete_session(request.cookies.get(COOKIE))
-    response.delete_cookie(COOKIE, path="/api/wallet")
+    store().delete_session(session_token(request))
+    response.delete_cookie(COOKIE, path=COOKIE_PATH)
+    response.delete_cookie(COOKIE, path=LEGACY_COOKIE_PATH)
     return {"ok": True}
+
+
+@router.post("/logout-all")
+async def wallet_logout_all(request: Request, response: Response):
+    """Sign this wallet out on every device."""
+    address = require_session(request)
+    ended = store().delete_sessions_for(address)
+    response.delete_cookie(COOKIE, path=COOKIE_PATH)
+    response.delete_cookie(COOKIE, path=LEGACY_COOKIE_PATH)
+    return {"ok": True, "sessions_ended": ended}
 
 
 @router.post("/agent/prepare")

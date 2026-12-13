@@ -38,10 +38,16 @@ test('simulation failures do not fabricate proprietary execution signals', () =>
   assert.doesNotMatch(source, /take_profit: Math\.round\(ticker\.price \* \(isLong \? 1\.75 : 0\.88\)\)/);
 });
 
-test('auth has no external identity provider; only local admin mode signs in', () => {
+test('terminal sign-in is the wallet session (no external identity provider)', () => {
   assert.doesNotMatch(authSource, /supabase/i);
-  assert.match(authSource, /VITE_LOCAL_ADMIN === 'true'/);
+  assert.match(authSource, /walletMe\(/);
+  assert.match(authSource, /signInWithWallet\(provider\)/);
   assert.match(authSource, /isAuthenticated: Boolean\(user\)/);
+  // switching wallet accounts ends the session
+  assert.match(authSource, /'accountsChanged'/);
+  assert.match(authSource, /current && current !== signedIn\) logout\(\)/);
+  // no bearer token is kept in JS; the session is an httpOnly cookie
+  assert.match(authSource, /session: null/);
 });
 
 test('free trade logs retain safe rows while protecting execution prices', () => {

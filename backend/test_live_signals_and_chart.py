@@ -1603,9 +1603,12 @@ def test_strategy_detail_endpoint_defaults_to_free_redaction(client):
     assert payload["entitlements"] == {
         "strategy_logic": False,
         "execution_parameters": False,
+        "strategy_rules": False,
     }
-    for restricted_key in ("logic_summary", "recommended_for", "parameters", "active_ticket", "markers"):
+    for restricted_key in ("logic_summary", "recommended_for", "active_ticket", "markers"):
         assert restricted_key not in payload
+    assert set(payload["parameters"]) <= {"timeframe", "commission"}
+    assert "entry_swing" in payload["locked_parameters"]
     assert payload["trades"]
     assert all(
         "entry_price" not in trade
@@ -1622,12 +1625,14 @@ def test_strategy_detail_endpoint_returns_restricted_fields_for_verified_pro(cli
         return True
 
     monkeypatch.setattr(main, "request_has_pro_access", verified_pro)
+    monkeypatch.setattr(main, "request_can_view_rules", verified_pro)
     response = client.get("/api/strategies/pippo-30m-grd")
     assert response.status_code == 200
     payload = response.json()
     assert payload["entitlements"] == {
         "strategy_logic": True,
         "execution_parameters": True,
+        "strategy_rules": True,
     }
     assert payload["logic_summary"]
     assert payload["recommended_for"]
@@ -2413,3 +2418,20 @@ def test_landing_summary_endpoint_is_public_and_light(client):
     assert data["total"] == len(data["algos"]) > 0
     assert len(res.content) < 20_000
     assert "\"trades\":" not in res.text and "\"markers\":" not in res.text
+
+
+def test_strategy_detail_endpoint_regular_wallet_keeps_trades_but_locks_rules(client, monkeypatch):
+    async def yes(_request):
+        return True
+
+    async def no(_request):
+        return False
+
+    monkeypatch.setattr(main, "request_has_pro_access", yes)
+    monkeypatch.setattr(main, "request_can_view_rules", no)
+    payload = client.get("/api/strategies/pippo-30m-grd").json()
+    assert payload["entitlements"] == {"strategy_logic": True, "execution_parameters": True, "strategy_rules": False}
+    assert "logic_summary" not in payload and "recommended_for" not in payload
+    assert set(payload["parameters"]) <= {"timeframe", "commission"} and payload["locked_parameters"]
+    assert any("entry_price" in t for t in payload["trades"])
+    assert isinstance(payload["markers"], list)

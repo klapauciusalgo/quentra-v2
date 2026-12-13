@@ -24,6 +24,8 @@ BACKEND_DIR = Path(__file__).resolve().parent
 DEFAULT_DB = BACKEND_DIR / "runtime" / "wallet.db"
 DEFAULT_KEY_FILE = BACKEND_DIR / "runtime" / "secrets" / "agent_master.key"
 SESSION_TTL_S = 7 * 24 * 3600
+MAX_SESSIONS_PER_WALLET = 10
+PLANS = {"regular", "pro"}
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sign_in_nonces (
@@ -37,6 +39,12 @@ CREATE TABLE IF NOT EXISTS sessions (
     address TEXT NOT NULL,
     created_at REAL NOT NULL,
     expires_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS wallet_plans (
+    address TEXT PRIMARY KEY,
+    plan TEXT NOT NULL,
+    note TEXT,
+    updated_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS agents (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -128,6 +136,10 @@ class WalletStore:
         with self._lock, self._conn() as c:
             c.execute("DELETE FROM sessions WHERE expires_at < ?", (now,))
             c.execute("INSERT INTO sessions VALUES (?, ?, ?, ?)", (_hash(token), address, now, now + ttl_s))
+            # Cap concurrent sessions per wallet: the oldest ones are signed out.
+            c.execute("""DELETE FROM sessions WHERE address = ? AND token_hash NOT IN (
+                           SELECT token_hash FROM sessions WHERE address = ? ORDER BY created_at DESC LIMIT ?)""",
+                      (address, address, MAX_SESSIONS_PER_WALLET))
         return token
 
     def session_address(self, token: Optional[str]) -> Optional[str]:
@@ -138,6 +150,33 @@ class WalletStore:
         if not row or row["expires_at"] < time.time():
             return None
         return row["address"]
+
+    # ---------------------------------------------------------------- plans
+    def plan(self, address: str) -> str:
+        """'pro' or 'regular'. Every wallet is regular until an admin sets it."""
+        with self._conn() as c:
+            row = c.execute("SELECT plan FROM wallet_plans WHERE address = ?", (address.lower(),)).fetchone()
+        return row["plan"] if row and row["plan"] in PLANS else "regular"
+
+    def set_plan(self, address: str, plan: str, note: Optional[str] = None) -> None:
+        if plan not in PLANS:
+            raise ValueError(f"plan must be one of {sorted(PLANS)}")
+        with self._lock, self._conn() as c:
+            if plan == "regular":
+                c.execute("DELETE FROM wallet_plans WHERE address = ?", (address.lower(),))
+            else:
+                c.execute("INSERT INTO wallet_plans VALUES (?, ?, ?, ?) ON CONFLICT(address) DO UPDATE SET "
+                          "plan = excluded.plan, note = excluded.note, updated_at = excluded.updated_at",
+                          (address.lower(), plan, note, time.time()))
+
+    def plans(self) -> list[dict]:
+        with self._conn() as c:
+            return [dict(r) for r in c.execute("SELECT address, plan, note, updated_at FROM wallet_plans ORDER BY updated_at DESC")]
+
+    def delete_sessions_for(self, address: str) -> int:
+        """Sign a wallet out everywhere. Returns the number of sessions removed."""
+        with self._lock, self._conn() as c:
+            return c.execute("DELETE FROM sessions WHERE address = ?", (address,)).rowcount
 
     def delete_session(self, token: Optional[str]) -> None:
         if token:
