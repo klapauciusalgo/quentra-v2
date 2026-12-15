@@ -49,3 +49,32 @@ test('yearly rows include algo and buy-and-hold drawdown', () => {
   assert.equal(rows[0].bhDd, -26);
   assert.equal(rows[1].dd, null);
 });
+
+test('an open position is marked to market into its entry year when included', () => {
+  const yearly = [{ year: 2026, total_return_pct: -7.42, trades: 1, wins: 0, losses: 1 }];
+  const trades = [
+    { status: 'CLOSED', entry_time: '2026-09-21 00:00:00', exit_time: '2026-10-26 00:00:00', net_return_pct: -7.42 },
+    { status: 'OPEN', entry_time: '2026-10-26 00:00:00', exit_time: 'RUNNING', net_return_pct: 40 },
+  ];
+  const off = buildYoyComparison(yearly, market, [], trades);
+  assert.equal(off.rows[0].algoReturn, -7.42);
+  assert.equal(off.rows[0].openReturn, null);
+  assert.equal(off.summary.openCount, 0);
+
+  const on = buildYoyComparison(yearly, market, [], trades, true);
+  const row = on.rows[0];
+  assert.equal(row.realized, -7.42);
+  assert.equal(row.openReturn, 40);
+  assert.ok(Math.abs(row.algoReturn - ((0.9258 * 1.4 - 1) * 100)) < 1e-9);
+  assert.ok(Math.abs(row.vsBh - (row.algoReturn + 30)) < 1e-9);
+  assert.equal(row.stats.trades, 1); // closed-trade stats stay realized-only
+  assert.equal(on.summary.openCount, 1);
+  assert.ok(Math.abs(on.summary.realizedTotal + 7.42) < 1e-9);
+  assert.ok(Math.abs(row.dd + 7.42) < 1e-9); // the open gain comes after the loss: no deeper trough
+});
+
+test('a year with only an open position gets its own row', () => {
+  const trades = [{ status: 'OPEN', entry_time: '2027-01-05 00:00:00', net_return_pct: -3 }];
+  const { rows } = buildYoyComparison([], [], [], trades, true);
+  assert.deepEqual(rows.map((r) => [r.year, r.realized, r.openReturn, r.algoReturn]), [[2027, null, -3, -3]]);
+});

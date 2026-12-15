@@ -435,3 +435,50 @@ def test_failed_read_back_does_not_report_a_placed_order_as_failed(tmp_path, mon
     finally:
         order_api.configure()
         wallet_api.configure()
+
+
+def test_orders_and_automation_follow_the_wallets_chosen_network(tmp_path, monkeypatch):
+    import httpx
+    import order_api
+    import position_api
+    import wallet_api
+    monkeypatch.setattr(position_api, "label_algos", lambda positions, *a, **k: positions)
+    monkeypatch.delenv("QUENTRA_EXECUTION", raising=False)
+    monkeypatch.delenv("QUENTRA_EXECUTION_MAINNET", raising=False)
+    wallets = WalletStore(db_path=tmp_path / "w.db", key_file=tmp_path / "k.key")
+    wallet_api.configure(wallet_store=wallets, transport=httpx.MockTransport(lambda r: httpx.Response(200, json=[])))
+    store = ExecutionStore(tmp_path / "w.db")
+    venues = {"testnet": FakeHL(), "mainnet": FakeHL()}
+    exe = Executor(store, wallets, lambda: ["testnet", "mainnet"], exchange_factory=lambda n: venues[n])
+    order_api.configure(OrderManager(store, exe))
+    execution_api.configure(store=store, exe=exe)
+    app = FastAPI()
+    app.include_router(order_api.router)
+    app.include_router(execution_api.router)
+    client = TestClient(app, base_url="https://quentra.test")
+    client.cookies.set("quentra_wallet", wallets.create_session(ADDR))
+    body = {"coin": "ETH", "side": "long", "type": "market", "size": 0.01}
+    try:
+        wallets.activate_agent(wallets.create_pending_agent(ADDR, "testnet", "0xT", "0x" + "11" * 32, 1, 1))
+        assert client.post("/api/wallet/orders", json=body).status_code == 200
+        placed = lambda n: sum(1 for c in venues[n].calls if c[0] == "order")
+        assert placed("testnet") == 1 and placed("mainnet") == 0
+
+        wallets.set_network_pref(ADDR, "mainnet")
+        snap = client.get("/api/wallet/execution").json()
+        assert snap["network"] == "mainnet" and snap["execution_available"] is False and snap["agent_active"] is False
+        r = client.post("/api/wallet/orders", json=body)
+        assert r.status_code == 403 and "mainnet" in r.json()["detail"]          # mainnet gate closed
+        assert client.put("/api/wallet/execution", json={"trading_enabled": True}).status_code == 403
+
+        monkeypatch.setenv("QUENTRA_EXECUTION_MAINNET", "1")
+        assert client.post("/api/wallet/orders", json=body).status_code == 409   # the testnet agent does not count
+        wallets.activate_agent(wallets.create_pending_agent(ADDR, "mainnet", "0xM", "0x" + "22" * 32, 1, 1))
+        before = placed("testnet")
+        assert client.post("/api/wallet/orders", json=body).status_code == 200
+        assert placed("mainnet") == 1 and placed("testnet") == before
+        assert client.put("/api/wallet/execution", json={"trading_enabled": True}).json()["settings"]["trading_enabled"] is True
+        assert store.settings(ADDR, "testnet")["trading_enabled"] is False        # settings are per network
+    finally:
+        order_api.configure(None)
+        execution_api.configure()

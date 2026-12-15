@@ -50,7 +50,7 @@ export const STRATEGY_BRANDING = {
   'b48-1h-breakout-runner': {
     name: 'B48 Runner',
     short_name: 'B48 Runner',
-    subtitle: '1H 48-Hour Breakout · Vol-Sized · BTC',
+    subtitle: '1H 48-Hour Breakout · Vol-Sized',
     philosophy: 'Ride the breakout, size for the storm.',
   },
   'pippo-30m-scalp': {

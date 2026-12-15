@@ -339,7 +339,8 @@ class CancelAllIn(BaseModel):
 
 def _read_context(request: Request) -> tuple[str, str]:
     """Reads need a wallet session only (no agent), so the form can render before approval."""
-    return wallet_api.require_session(request), wallet_api.network()
+    address = wallet_api.require_session(request)
+    return address, wallet_api.network_for(address)
 
 
 async def _run(fn):

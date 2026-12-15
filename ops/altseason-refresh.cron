@@ -1,0 +1,3 @@
+# Daily altseason dashboard refresh, 00:20 UTC (after the daily candle close). Install with `crontab -e` as the service user.
+# First run on a new server: python3 backend/altseason/refresh.py --bootstrap   (full download, ~1-2 h)
+20 0 * * * cd /home/ubuntu/quentra/Quentra/backend && /usr/bin/python3 altseason/refresh.py >> runtime/altseason_refresh.log 2>&1

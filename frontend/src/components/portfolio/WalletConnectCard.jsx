@@ -71,7 +71,7 @@ function Btn({ children, onClick, busy, tone = 'primary', disabled }) {
  * approve Quentra's trade-only agent wallet. Reports the session upwards via
  * `onSession({ address, agent })` so the dashboard can label the account.
  */
-export default function WalletConnectCard({ onSession }) {
+export default function WalletConnectCard({ onSession, network }) {
   const [config, setConfig] = useState(null);
   const [me, setMe] = useState(null);
   const [busy, setBusy] = useState(null);
@@ -99,6 +99,11 @@ export default function WalletConnectCard({ onSession }) {
       .catch(() => setMe({ address: null }));
   }, [refresh]);
 
+  // The dashboard switched networks: reload this wallet's agent for the new network.
+  useEffect(() => {
+    if (network && me?.address && me.network !== network) refresh(true).catch(() => {});
+  }, [network, me, refresh]);
+
   const run = async (name, fn) => {
     setBusy(name); setError(null);
     try { await fn(); } catch (err) {
@@ -108,7 +113,7 @@ export default function WalletConnectCard({ onSession }) {
   };
 
   const stage = walletStage({ hasProvider: Boolean(provider), me });
-  const net = config?.network || me?.network || 'testnet';
+  const net = me?.network || config?.network || 'testnet';
   const unavailable = config && !config.signing_available;
   const agent = me?.agent;
 

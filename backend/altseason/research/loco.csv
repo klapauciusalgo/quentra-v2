@@ -1,0 +1,5 @@
+heldout,train_score_best,heldout_score_best,heldout_score_top20_median,heldout_score_top100_median,heldout_max_possible,random_rules_median,random_rules_p90,pctile_best_vs_random,pctile_top20med_vs_random,heldout_fp_best,heldout_caps_best,best_rule
+C1_2017-18,12.75,2.33,2.02,1.59,3.0,0.18,2.08,96.1,88.3,1,2017-12:1.00 2018-03:0.79,T3_dhi365 < -0.6222 (q0.40) AND DOMS_chg30 > 2.3 (q0.80) AND DOMS_chg90 > 0.6194 (q0.50) | persist 1of1 | cool 90
+C2_2019-21,6.12,4.82,4.82,2.82,11.0,2.21,5.84,81.3,81.3,1,2019-01:0.00 2020-01:0.00 2020-05:0.84 2020-11:0.38 2021-01:0.69 2021-07:0.00 2021-10:0.39,AUSD_roc14 > 0.1279 (q0.80) AND AUSD_sma140 > -0.01924 (q0.60) AND DOM_chg60 > 2.411 (q0.70) | persist 1of1 | cool 60
+C3_2022-24,12.94,-0.5,0.0,0.0,3.0,0.0,0.43,30.6,45.8,1,2022-06:0.00 2022-12:0.00 2023-10:0.00 2024-11:0.00,DOM_dlo365 > 9.88 (q0.60) AND DOM_x50_200 < 0.7446 (q0.50) AND STD_rsi14 < 43.8 (q0.30) | persist 1of1 | cool 90
+C4_2025-26,15.08,-0.0,-0.04,-0.04,1.0,-0.5,0.0,58.6,57.5,0,2025-06:0.00,T3_dhi365 < -0.6222 (q0.40) AND DOMS_chg30 > 2.3 (q0.80) AND DOMS_chg90 > 0.6194 (q0.50) | persist 1of1 | cool 90

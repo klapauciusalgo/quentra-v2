@@ -71,6 +71,11 @@ function isTradeRunning(trade) {
   return status === 'OPEN' || status === 'RUNNING' || trade.is_active === true || String(trade.exit_time).includes('RUNNING');
 }
 
+/** RSI pane height: ~24% of the chart (155 px at the 650 px desktop height), at least 96 px on phones. */
+export function rsiPaneHeight(chartHeight) {
+  return Math.round(Math.min(155, Math.max(96, (Number(chartHeight) || 650) * 0.24)));
+}
+
 function calculateRsiData(candles, period = 14, maPeriod = 9) {
   if (!Array.isArray(candles) || candles.length <= period) {
     return { rsi: [], ma: [], levels: [] };
@@ -673,9 +678,12 @@ export default function TradingChart({
 
     const container = chartContainerRef.current;
     const initialWidth = Math.max(300, container.clientWidth || container.parentElement?.clientWidth || (typeof window !== 'undefined' ? window.innerWidth - 64 : 800));
+    // Size the canvas to its container (clamp(440px, 125vw, 650px)): a fixed
+    // 650 px canvas overflowed the shorter mobile container and clipped the RSI pane.
+    const initialHeight = Math.max(320, Math.floor(container.clientHeight || 650));
     const chart = createChart(container, {
       width: initialWidth,
-      height: 650,
+      height: initialHeight,
       layout: {
         background: { type: ColorType.Solid, color: isDark ? '#07080A' : '#FFFFFF' },
         textColor: isDark ? '#86868B' : '#6E6E73',
@@ -725,7 +733,7 @@ export default function TradingChart({
 
     // RSI pane: fixed 0-100 oscillator with 30/50/70 guides.
     const rsiPane = chart.addPane();
-    rsiPane.setHeight(155);
+    rsiPane.setHeight(rsiPaneHeight(initialHeight));
     rsiPaneRef.current = rsiPane;
     rsiPane.priceScale('right').applyOptions({
       autoScale: true,
@@ -1029,8 +1037,10 @@ export default function TradingChart({
       resizeObserver = new ResizeObserver((entries) => {
         if (!entries || entries.length === 0 || !chartRef.current) return;
         const entryWidth = Math.floor(entries[0].contentRect.width);
+        const entryHeight = Math.floor(entries[0].contentRect.height);
         if (entryWidth > 50) {
-          chartRef.current.applyOptions({ width: entryWidth });
+          chartRef.current.applyOptions(entryHeight > 200 ? { width: entryWidth, height: entryHeight } : { width: entryWidth });
+          if (entryHeight > 200 && rsiPaneRef.current) rsiPaneRef.current.setHeight(rsiPaneHeight(entryHeight));
           if (shouldResetViewportRef.current && candlesRef.current.length > 0) {
             anchorToLatest(chartRef.current);
             shouldResetViewportRef.current = false;
@@ -1043,7 +1053,9 @@ export default function TradingChart({
     // Window Resize fallback listener
     const handleResize = () => {
       if (chartRef.current && container) {
-        chartRef.current.applyOptions({ width: container.clientWidth });
+        const h = container.clientHeight;
+        chartRef.current.applyOptions(h > 200 ? { width: container.clientWidth, height: h } : { width: container.clientWidth });
+        if (h > 200 && rsiPaneRef.current) rsiPaneRef.current.setHeight(rsiPaneHeight(h));
         if (shouldResetViewportRef.current && candlesRef.current.length > 0) {
           anchorToLatest(chartRef.current);
           shouldResetViewportRef.current = false;

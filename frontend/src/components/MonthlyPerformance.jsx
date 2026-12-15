@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { CalendarDays, ChevronLeft, ChevronRight } from 'lucide-react';
 import { formatPercent } from '../utils/formatters';
 import { availableYears, buildMonthlyView, tintStrength } from '../utils/monthlyPerformance';
+import { LiveChip, OpenBreakdown } from './OpenPositionBits';
 
 function tint(value) {
   if (value === null || value === undefined) return undefined;
@@ -20,12 +21,13 @@ function ReturnCell({ value, best, emptyLabel = '—' }) {
   );
 }
 
-function StatTile({ label, value, tone, sub }) {
+function StatTile({ label, value, tone, sub, extra, live = false }) {
   const color = tone === 'pos' ? 'text-apple-green' : tone === 'neg' ? 'text-apple-red' : 'text-apple-text';
   return (
     <div className="rounded-2xl border border-black/[0.06] dark:border-white/[0.08] bg-black/[0.015] dark:bg-white/[0.02] p-3.5 min-w-0">
-      <div className="text-[10px] font-medium uppercase tracking-wider text-apple-muted">{label}</div>
+      <div className="flex items-center gap-1.5 text-[10px] font-medium uppercase tracking-wider text-apple-muted">{label}{live ? <LiveChip /> : null}</div>
       <div className={`mt-1 font-mono text-lg font-bold tabular-nums truncate ${color}`}>{value}</div>
+      {extra || null}
       {sub ? <div className="mt-0.5 text-[11px] leading-snug text-apple-muted">{sub}</div> : null}
     </div>
   );
@@ -39,7 +41,7 @@ function DdCell({ value, muted = false }) {
   return <span className={muted ? 'text-apple-red/70' : 'text-apple-red/90'}>{formatPercent(value)}</span>;
 }
 
-export default function MonthlyPerformance({ strategyId, algoName, trades = [], selectedAsset = 'BTCUSDT', compareAlgos = [], yearlyMarket = [] }) {
+export default function MonthlyPerformance({ strategyId, algoName, trades = [], selectedAsset = 'BTCUSDT', compareAlgos = [], yearlyMarket = [], includeOpen = false }) {
   const assetLabel = selectedAsset === 'ETHUSDT' ? 'ETH' : 'BTC';
   const [market, setMarket] = useState([]);
   const [marketState, setMarketState] = useState('loading');
@@ -85,9 +87,9 @@ export default function MonthlyPerformance({ strategyId, algoName, trades = [], 
   }, [activeYear, years.length]);
 
   const view = useMemo(
-    () => buildMonthlyView(trades, market, activeYear, compareAlgos),
+    () => buildMonthlyView(trades, market, activeYear, compareAlgos, new Date(), includeOpen),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [trades, market, activeYear, compareAlgos.map((a) => a.id).join('|')],
+    [trades, market, activeYear, compareAlgos.map((a) => a.id).join('|'), includeOpen],
   );
   const s = view.summary;
   const loadingMarket = marketState === 'loading';
@@ -155,6 +157,8 @@ export default function MonthlyPerformance({ strategyId, algoName, trades = [], 
           label={`${activeYear} return`}
           value={s.yearReturn === null ? '—' : formatPercent(s.yearReturn)}
           tone={toneOf(s.yearReturn)}
+          live={s.openCount > 0}
+          extra={s.openCount ? <OpenBreakdown realized={s.yearRealized} open={s.yearOpen} align="left" /> : null}
           sub={s.bhReturn !== null ? `${assetLabel} buy & hold ${formatPercent(s.bhReturn)}`
             : loadingMarket ? `Loading ${assetLabel} data…` : marketState === 'error' ? `${assetLabel} data unavailable` : `No ${assetLabel} data for ${activeYear}`}
         />
@@ -173,7 +177,9 @@ export default function MonthlyPerformance({ strategyId, algoName, trades = [], 
         <StatTile
           label="Positive months"
           value={s.tradedMonths ? `${s.positiveMonths} / ${s.tradedMonths}` : '—'}
-          sub={s.trades ? `${s.trades} trades · ${winRate}% win rate` : 'No trades this year'}
+          sub={s.trades || s.openCount
+            ? `${s.trades} closed${s.openCount ? ` + ${s.openCount} open` : ''}${winRate === null ? '' : ` · ${winRate}% win rate`}`
+            : 'No trades this year'}
         />
         <StatTile
           label="Best · Worst month"
@@ -210,9 +216,11 @@ export default function MonthlyPerformance({ strategyId, algoName, trades = [], 
                   <th scope="row" className="p-3 font-semibold text-apple-text font-mono text-left sticky left-0 z-10 bg-white dark:bg-[#0E1017]">
                     {row.label}
                     {row.partial && !muted ? <span className="ml-1.5 text-[9px] font-medium text-apple-muted align-middle">MTD</span> : null}
+                    {row.stats?.openCount ? <LiveChip className="ml-1.5" /> : null}
                   </th>
                   <td className="p-3 text-right font-mono tabular-nums" style={tint(row.algoReturn)}>
                     <ReturnCell value={row.algoReturn} best={row.best === 'algo'} emptyLabel={muted ? 'Upcoming' : 'No trades'} />
+                    {row.stats?.openCount ? <OpenBreakdown realized={row.stats.realized} open={row.stats.open} /> : null}
                   </td>
                   <td className="p-3 text-right font-mono tabular-nums"><DdCell value={row.dd} /></td>
                   <td className="p-3 text-right font-mono tabular-nums">
@@ -231,12 +239,15 @@ export default function MonthlyPerformance({ strategyId, algoName, trades = [], 
                       <ReturnCell value={row.compares[a.id]} best={row.best === a.id} emptyLabel={muted ? '' : '—'} />
                     </td>
                   ))}
-                  <td className="p-3 text-right text-apple-muted font-mono tabular-nums">{row.stats ? row.stats.trades : '—'}</td>
+                  <td className="p-3 text-right text-apple-muted font-mono tabular-nums">
+                    {row.stats ? row.stats.trades : '—'}
+                    {row.stats?.openCount ? <div className="whitespace-nowrap text-[10px] text-apple-green">+{row.stats.openCount} open</div> : null}
+                  </td>
                   <td className="p-3 text-right text-apple-text font-mono tabular-nums">
-                    {row.stats ? `${Math.round((row.stats.wins / row.stats.trades) * 100)}%` : '—'}
+                    {row.stats?.trades ? `${Math.round((row.stats.wins / row.stats.trades) * 100)}%` : '—'}
                   </td>
                   <td className="p-3 text-right text-apple-dim font-mono tabular-nums">
-                    {row.stats ? `${row.stats.wins}W / ${row.stats.losses}L` : '—'}
+                    {row.stats?.trades ? `${row.stats.wins}W / ${row.stats.losses}L` : '—'}
                   </td>
                 </tr>
               );
@@ -245,7 +256,10 @@ export default function MonthlyPerformance({ strategyId, algoName, trades = [], 
           <tfoot>
             <tr className="border-t border-black/[0.1] dark:border-white/[0.12] bg-black/[0.02] dark:bg-white/[0.03] text-[11px]">
               <th scope="row" className="p-3 font-semibold text-apple-text text-left sticky left-0 z-10 bg-[#f6f6f7] dark:bg-[#15171f]">{activeYear}</th>
-              <td className="p-3 text-right font-mono tabular-nums"><ReturnCell value={s.yearReturn} /></td>
+              <td className="p-3 text-right font-mono tabular-nums">
+                <ReturnCell value={s.yearReturn} />
+                {s.openCount ? <OpenBreakdown realized={s.yearRealized} open={s.yearOpen} /> : null}
+              </td>
               <td className="p-3 text-right font-mono tabular-nums font-semibold"><DdCell value={s.yearDrawdown} /></td>
               <td className="p-3 text-right font-mono tabular-nums">
                 {s.bhReturn === null ? '—' : <span className={s.bhReturn >= 0 ? 'text-apple-green/80' : 'text-apple-red/80'}>{formatPercent(s.bhReturn)}</span>}
@@ -257,7 +271,10 @@ export default function MonthlyPerformance({ strategyId, algoName, trades = [], 
               {compareAlgos.map((a) => (
                 <td key={a.id} className="p-3 text-right font-mono tabular-nums"><ReturnCell value={s.compareTotals[a.id]} /></td>
               ))}
-              <td className="p-3 text-right text-apple-muted font-mono tabular-nums">{s.trades || '—'}</td>
+              <td className="p-3 text-right text-apple-muted font-mono tabular-nums">
+                {s.trades || (s.openCount ? 0 : '—')}
+                {s.openCount ? <div className="whitespace-nowrap text-[10px] text-apple-green">+{s.openCount} open</div> : null}
+              </td>
               <td className="p-3 text-right text-apple-text font-mono tabular-nums">{winRate === null ? '—' : `${winRate}%`}</td>
               <td className="p-3 text-right text-apple-dim font-mono tabular-nums">{s.trades ? `${s.wins}W / ${s.losses}L` : '—'}</td>
             </tr>
@@ -265,7 +282,7 @@ export default function MonthlyPerformance({ strategyId, algoName, trades = [], 
         </table>
       </div>
       <p className="text-[10px] text-apple-dim">
-        Months group closed trades by entry date and compound their returns. {assetLabel} buy &amp; hold runs from the month&apos;s first daily open to its last close (MTD = month to date).
+        Months group trades by entry date and compound their returns{includeOpen ? '; LIVE months add the open position marked to market at the live price (after fees), and win rate and W / L count closed trades only' : ''}. {assetLabel} buy &amp; hold runs from the month&apos;s first daily open to its last close (MTD = month to date).
         Max DD = deepest peak-to-trough fall of the algo&apos;s compounded closed trades in that month (year in the total row); {assetLabel} DD uses daily closes from the period&apos;s first open.
         Cell shading scales with the size of the return. {compareAlgos.length ? '★ marks the best algo that month.' : 'Pick algos in "Compare with" above to add them here.'}
       </p>

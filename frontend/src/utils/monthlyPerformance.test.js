@@ -75,3 +75,27 @@ test('monthly rows carry algo and buy-and-hold drawdown, plus the year drawdown'
   assert.equal(view.rows[1].dd, null);
   assert.ok(view.summary.yearDrawdown <= 0);
 });
+
+test('open positions are marked into their entry month only when included', async () => {
+  const { buildMonthlyView, availableYears, openTrades } = await import('./monthlyPerformance.js');
+  const trades = [
+    { status: 'CLOSED', entry_time: '2026-09-21 00:00:00', exit_time: '2026-10-26 00:00:00', net_return_pct: -7.42 },
+    { status: 'OPEN', entry_time: '2026-10-26 00:00:00', exit_time: 'RUNNING', net_return_pct: 40 },
+    { status: 'OPEN', entry_time: '2026-10-27 00:00:00', net_return_pct: 'n/a' },
+  ];
+  assert.equal(openTrades(trades).length, 1);
+  const now = new Date(Date.UTC(2026, 11, 15));
+  const off = buildMonthlyView(trades, [], 2026, [], now);
+  assert.equal(off.rows[9].algoReturn, null);
+  assert.equal(off.summary.openCount, 0);
+  const on = buildMonthlyView(trades, [], 2026, [], now, true);
+  const oct = on.rows[9];
+  assert.equal(oct.algoReturn, 40);
+  assert.equal(oct.stats.trades, 0);
+  assert.equal(oct.stats.openCount, 1);
+  assert.equal(on.summary.yearRealized, -7.42);
+  assert.equal(on.summary.yearOpen, 40);
+  assert.ok(Math.abs(on.summary.yearReturn - ((0.9258 * 1.4 - 1) * 100)) < 1e-9);
+  assert.equal(on.summary.trades, 1);
+  assert.deepEqual(availableYears([{ status: 'OPEN', entry_time: '2027-02-01', net_return_pct: 1 }], []), [2027]);
+});

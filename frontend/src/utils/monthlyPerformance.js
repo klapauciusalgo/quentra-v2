@@ -1,10 +1,27 @@
 // Month-by-month performance of an algo vs buy-and-hold and other algos.
-// Months group closed trades by ENTRY month (same convention as the YoY table).
+// Months group trades by ENTRY month (same convention as the YoY table). An
+// open position is marked to market (its live net_return_pct) and, when
+// `includeOpen` is on, compounds into its entry month after the closed trades.
 
 export const MONTH_LABELS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 function isClosed(trade) {
   return ['CLOSED', 'EXITED', 'FLAT'].includes(String(trade?.status || '').toUpperCase());
+}
+
+const OPEN_STATUSES = ['OPEN', 'RUNNING', 'ACTIVE', 'IN_POSITION'];
+
+export function isOpenTrade(trade) {
+  return OPEN_STATUSES.includes(String(trade?.status || '').toUpperCase())
+    && Number.isFinite(Number(trade?.net_return_pct));
+}
+
+/** Open (marked-to-market) trades, oldest entry first. */
+export function openTrades(trades = []) {
+  return (Array.isArray(trades) ? trades : [])
+    .filter(isOpenTrade)
+    .slice()
+    .sort((a, b) => String(a.entry_time).localeCompare(String(b.entry_time)));
 }
 
 function entryYm(trade) {
@@ -33,10 +50,15 @@ export function closedByExit(trades = []) {
     .sort((a, b) => String(a.exit_time || a.entry_time).localeCompare(String(b.exit_time || b.entry_time)));
 }
 
+/** Closed trades by exit, then (optionally) open trades marked to market. */
+function realisedThenOpen(trades = [], includeOpen = false) {
+  return includeOpen ? [...closedByExit(trades), ...openTrades(trades)] : closedByExit(trades);
+}
+
 /** {year: drawdown%} for trades grouped by entry year (same grouping as the YoY table). */
-export function yearlyDrawdowns(trades = []) {
+export function yearlyDrawdowns(trades = [], includeOpen = false) {
   const byYear = new Map();
-  for (const t of closedByExit(trades)) {
+  for (const t of realisedThenOpen(trades, includeOpen)) {
     const ym = entryYm(t);
     if (!ym) continue;
     if (!byYear.has(ym[0])) byYear.set(ym[0], []);
@@ -46,25 +68,52 @@ export function yearlyDrawdowns(trades = []) {
 }
 
 function compoundPct(returnsPct) {
+  if (returnsPct.length === 1) return Number(returnsPct[0]) || 0;
   return (returnsPct.reduce((acc, r) => acc * (1 + (Number(r) || 0) / 100), 1) - 1) * 100;
 }
 
-/** {`${year}-${month}`: {ret, trades, wins, losses}} for closed trades. */
-export function monthlyFromTrades(trades = []) {
+/**
+ * {`${year}-${month}`: {ret, dd, trades, wins, losses, realized, open, openCount, openTrades}}.
+ * trades/wins/losses count closed trades only; `ret` adds open positions when includeOpen.
+ */
+export function monthlyFromTrades(trades = [], includeOpen = false) {
   const buckets = new Map();
-  for (const t of closedByExit(trades)) {
+  const bucket = (t) => {
     const ym = entryYm(t);
-    if (!ym) continue;
+    if (!ym) return null;
     const key = `${ym[0]}-${ym[1]}`;
-    const b = buckets.get(key) || { returns: [], wins: 0, losses: 0 };
+    if (!buckets.has(key)) buckets.set(key, { returns: [], open: [], openTrades: [], wins: 0, losses: 0 });
+    return buckets.get(key);
+  };
+  for (const t of closedByExit(trades)) {
+    const b = bucket(t);
+    if (!b) continue;
     const r = Number(t.net_return_pct) || 0;
     b.returns.push(r);
     if (r > 0) b.wins += 1; else b.losses += 1;
-    buckets.set(key, b);
+  }
+  if (includeOpen) {
+    for (const t of openTrades(trades)) {
+      const b = bucket(t);
+      if (!b) continue;
+      b.open.push(Number(t.net_return_pct));
+      b.openTrades.push(t);
+    }
   }
   const out = {};
   for (const [key, b] of buckets) {
-    out[key] = { ret: compoundPct(b.returns), dd: drawdownPct(b.returns), trades: b.returns.length, wins: b.wins, losses: b.losses };
+    const all = [...b.returns, ...b.open];
+    out[key] = {
+      ret: compoundPct(all),
+      dd: drawdownPct(all),
+      trades: b.returns.length,
+      wins: b.wins,
+      losses: b.losses,
+      realized: b.returns.length ? compoundPct(b.returns) : null,
+      open: b.open.length ? compoundPct(b.open) : null,
+      openCount: b.open.length,
+      openTrades: b.openTrades,
+    };
   }
   return out;
 }
@@ -72,7 +121,7 @@ export function monthlyFromTrades(trades = []) {
 export function availableYears(trades = [], market = []) {
   const years = new Set();
   for (const t of trades || []) {
-    const ym = isClosed(t) ? entryYm(t) : null;
+    const ym = isClosed(t) || isOpenTrade(t) ? entryYm(t) : null;
     if (ym) years.add(ym[0]);
   }
   for (const m of market || []) years.add(Number(m.year));
@@ -86,9 +135,10 @@ export function availableYears(trades = [], market = []) {
  * @param {number} year
  * @param {Array} compareAlgos    [{id, name, trades}]
  * @param {Date} now              months after `now` are "upcoming"
+ * @param {boolean} includeOpen   mark open positions to market into their entry month
  */
-export function buildMonthlyView(trades, market, year, compareAlgos = [], now = new Date()) {
-  const mine = monthlyFromTrades(trades);
+export function buildMonthlyView(trades, market, year, compareAlgos = [], now = new Date(), includeOpen = false) {
+  const mine = monthlyFromTrades(trades, includeOpen);
   const others = compareAlgos.map((a) => ({ id: a.id, name: a.name, data: monthlyFromTrades(a.trades) }));
   const bh = new Map((market || []).filter((m) => Number(m.year) === Number(year)).map((m) => [Number(m.month), m]));
   const nowYm = now.getUTCFullYear() * 12 + now.getUTCMonth();
@@ -127,12 +177,17 @@ export function buildMonthlyView(trades, market, year, compareAlgos = [], now = 
   const totals = traded.reduce((acc, r) => ({
     trades: acc.trades + r.stats.trades, wins: acc.wins + r.stats.wins, losses: acc.losses + r.stats.losses,
   }), { trades: 0, wins: 0, losses: 0 });
-  const yearTrades = closedByExit(trades).filter((t) => (entryYm(t) || [])[0] === Number(year));
+  const yearTrades = realisedThenOpen(trades, includeOpen).filter((t) => (entryYm(t) || [])[0] === Number(year));
+  const yearOpen = traded.filter((r) => r.stats.openCount);
+  const realizedMonths = traded.filter((r) => r.stats.realized !== null);
   return {
     rows,
     summary: {
       yearReturn,
       yearDrawdown: yearTrades.length ? drawdownPct(yearTrades.map((t) => t.net_return_pct)) : null,
+      yearRealized: realizedMonths.length ? compoundPct(realizedMonths.map((r) => r.stats.realized)) : null,
+      yearOpen: yearOpen.length ? compoundPct(yearOpen.map((r) => r.stats.open)) : null,
+      openCount: yearOpen.reduce((n, r) => n + r.stats.openCount, 0),
       bhReturn,
       vsBh: yearReturn !== null && bhReturn !== null ? yearReturn - bhReturn : null,
       positiveMonths: traded.filter((r) => r.algoReturn > 0).length,

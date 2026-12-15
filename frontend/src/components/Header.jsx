@@ -322,7 +322,7 @@ export default function Header({
                         className="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-apple-red hover:bg-apple-red/10 transition-colors font-medium cursor-pointer"
                       >
                         <LogOut className="w-4 h-4" />
-                        <span>Keluar / Sign Out</span>
+                        <span>Sign Out</span>
                       </button>
                       {user?.provider === 'wallet' && (
                         <button
@@ -349,7 +349,7 @@ export default function Header({
                 className="flex items-center gap-1.5 px-2 sm:px-3 py-1.5 bg-apple-blue hover:bg-blue-600 text-white rounded-full text-xs font-medium transition-colors cursor-pointer"
               >
                 <User className="w-3.5 h-3.5" />
-                <span className="hidden sm:inline">Masuk</span>
+                <span className="hidden sm:inline">Sign In</span>
               </button>
             )}
           </div>

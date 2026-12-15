@@ -6,6 +6,8 @@ replays use a null broadcaster, so they never reach this module; events older
 than ``STALE_AFTER_S`` are refused as a second line of defence.
 
 Safety rules
+* Signals run on every network Quentra trades (testnet and mainnet); each
+  network has its own agents, settings and positions.
 * Nothing trades unless: execution is on for the network (mainnet needs
   QUENTRA_EXECUTION_MAINNET=1), the wallet switched automated trading on, the
   algo is enabled with a budget, and the wallet has an active agent.
@@ -83,7 +85,7 @@ def _f(v, default=0.0) -> float:
 
 
 class Executor:
-    def __init__(self, store: ExecutionStore, wallets: WalletStore, network: Callable[[], str],
+    def __init__(self, store: ExecutionStore, wallets: WalletStore, network: Callable[[], "str | list[str]"],
                  exchange_factory: Optional[Callable[[str], HyperliquidExchange]] = None,
                  clock: Callable[[], float] = time.time):
         self.store = store
@@ -98,6 +100,12 @@ class Executor:
         # manual actions from the Positions panel all take this lock.
         self.lock = asyncio.Lock()
         self._idle_seen: set[tuple] = set()  # signals already logged as missed (re-broadcasts are not logged twice)
+
+    def networks(self) -> list[str]:
+        """Networks to act on: every network Quentra trades, each with its own wallets and positions."""
+        nets = self.network()
+        nets = [nets] if isinstance(nets, str) else list(nets)
+        return [n for n in nets if execution_enabled(n)]
 
     def exchange(self, net: str) -> HyperliquidExchange:
         if net not in self._exchanges:
@@ -129,9 +137,10 @@ class Executor:
 
     # ------------------------------------------------------------ dispatch
     async def handle(self, event: dict) -> None:
-        net = self.network()
-        if not execution_enabled(net):
-            return
+        for net in self.networks():
+            await self._handle_net(net, event)
+
+    async def _handle_net(self, net: str, event: dict) -> None:
         kind = event["type"]
         ticket = event.get("ticket") or {}
         strategy_id = event.get("strategy_id") or ticket.get("strategy_id")
@@ -258,7 +267,8 @@ class Executor:
             try:
                 stop = await ex.stop_order(key, coin, not is_long, fill["filled"], sl_px)
                 self.store.update_position(pos_id, sl_oid=stop["oid"], sl_px=stop["trigger_px"])
-                self.store.log(addr, net, "stop", f"Stop-loss set at ${stop['trigger_px']:,.2f}", strategy_id=sid, coin=coin)
+                self.store.log(addr, net, "stop", f"Stop-loss set at ${stop['trigger_px']:,.2f}", strategy_id=sid, coin=coin,
+                               data={"oid": stop.get("oid")})
             except ExchangeError as exc:
                 self.store.log(addr, net, "error", f"Position is open but the exchange stop failed: {exc}", ok=False,
                                strategy_id=sid, coin=coin)
@@ -306,12 +316,12 @@ class Executor:
             await self._cancel_quietly(ex, key, coin, pos.get("sl_oid"))
             self.store.close_position(pos["id"], fill["avg_px"])
             self.store.log(addr, net, "close", f"{reason}: closed {pos['side'].lower()} {fill['filled']} {coin} @ ${fill['avg_px']:,.2f} ({pnl_pct:+.2f}%)",
-                           strategy_id=sid, coin=coin)
+                           strategy_id=sid, coin=coin, data={"oid": fill.get("oid")})
             return
         remaining = max(pos["size"] - fill["filled"], 0.0)
         self.store.update_position(pos["id"], size=remaining)
         self.store.log(addr, net, "partial", f"{reason}: closed {fill['filled']} {coin} @ ${fill['avg_px']:,.2f} ({pnl_pct:+.2f}%)",
-                       strategy_id=sid, coin=coin)
+                       strategy_id=sid, coin=coin, data={"oid": fill.get("oid")})
         # resize the protective stop to the remaining size (and tighten it if the engine moved it)
         pos = self.store.open_position(addr, net, sid, coin)
         await self._replace_stop(net, ex, key, pos, coin, new_engine_stop, "Stop resized", force=True)
@@ -338,7 +348,8 @@ class Executor:
         stop = await ex.stop_order(key, coin, not is_long, pos["size"], target)
         await self._cancel_quietly(ex, key, coin, pos.get("sl_oid"))
         self.store.update_position(pos["id"], sl_oid=stop["oid"], sl_px=stop["trigger_px"])
-        self.store.log(addr, net, "stop", f"{label}: stop-loss now ${stop['trigger_px']:,.2f}", strategy_id=sid, coin=coin)
+        self.store.log(addr, net, "stop", f"{label}: stop-loss now ${stop['trigger_px']:,.2f}", strategy_id=sid, coin=coin,
+                       data={"oid": stop.get("oid")})
 
     @staticmethod
     async def _cancel_quietly(ex: HyperliquidExchange, key: str, coin: str, oid) -> None:
@@ -362,9 +373,12 @@ class Executor:
         (position_status, direction) or None if the algo is unknown.
         Returns the number of positions closed.
         """
-        net = self.network()
-        if not execution_enabled(net):
-            return 0
+        closed = 0
+        for net in self.networks():
+            closed += await self._reconcile_net(net, engine_status, min_age_s)
+        return closed
+
+    async def _reconcile_net(self, net: str, engine_status: Callable[[str, str], Optional[tuple]], min_age_s: float) -> int:
         closed = 0
         for pos in self.store.all_open_positions(net):
             if self._clock() - pos["opened_at"] < min_age_s:

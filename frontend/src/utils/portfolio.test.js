@@ -95,3 +95,40 @@ test('live report adapter: equity excludes deposits, empty algo fields stay empt
   const months = recentMonths(new Date(Date.UTC(2026, 11, 6)), 3);
   assert.deepEqual(months, ['2026-10', '2026-11', '2026-12']);
 });
+
+test('day detail helpers: WIB clock, breakdown and stepping between active days', async () => {
+  const { fmtWibTime, dayBreakdown, stepActiveDay } = await import('./portfolio.js');
+  assert.equal(fmtWibTime(Date.UTC(2026, 11, 14, 6, 5, 9)), '13:05:09');
+  assert.equal(fmtWibTime(Date.UTC(2026, 11, 14, 18, 0, 0)), '01:00:00'); // next WIB day
+  const day = {
+    pnl: 97.9, realized: 100, fees: 2.3, funding: 0.2, trades: 2,
+    orders: [
+      { coin: 'ETH', kind: 'open', size: 1, price: 2000, notional: 2000, fee: 0.8, closed_pnl: 0, net: -0.8, algo: 'B48 Runner' },
+      { coin: 'ETH', kind: 'close', size: 1, price: 2100, notional: 2100, fee: 1.5, closed_pnl: 100, net: 98.5, algo: null },
+    ],
+  };
+  const b = dayBreakdown(day);
+  assert.equal(b.net, 97.9); assert.equal(b.opens, 1); assert.equal(b.closes, 1); assert.equal(b.wins, 1);
+  assert.equal(b.volume, 4100); assert.equal(b.algoNet, -0.8); assert.equal(b.manualNet, 98.5); assert.deepEqual(b.coins, ['ETH']);
+  const days = [
+    { date: '2026-12-01', trades: 1 }, { date: '2026-12-02', trades: 0 }, { date: '2026-12-03', funding: -1 },
+    { date: '2026-12-04', trades: 0 }, { date: '2026-12-05', trades: 3, future: true },
+  ];
+  assert.equal(stepActiveDay(days, '2026-12-03', -1), '2026-12-01');
+  assert.equal(stepActiveDay(days, '2026-12-01', 1), '2026-12-03');
+  assert.equal(stepActiveDay(days, '2026-12-03', 1), null); // future days are skipped
+  assert.equal(stepActiveDay(days, '2026-12-01', -1), null);
+});
+
+test('demo days carry orders that add up to the day PnL', () => {
+  const d = demoPortfolio(new Date(Date.UTC(2026, 11, 6, 12)));
+  for (const m of Object.values(d.daily)) {
+    for (const day of m.days) {
+      assert.equal(day.orders.length, day.trades);
+      if (!day.trades) continue;
+      const realized = day.orders.reduce((a, o) => a + o.closed_pnl, 0);
+      assert.ok(Math.abs(realized - (day.pnl + day.fees - day.funding)) < 1e-6, day.date);
+      assert.ok(day.orders.every((o, i, arr) => i === 0 || arr[i - 1].time <= o.time));
+    }
+  }
+});

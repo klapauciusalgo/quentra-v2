@@ -60,6 +60,11 @@ CREATE TABLE IF NOT EXISTS agents (
     ended_at REAL
 );
 CREATE INDEX IF NOT EXISTS agents_owner ON agents (address, network, status);
+CREATE TABLE IF NOT EXISTS wallet_networks (
+    address TEXT PRIMARY KEY,
+    network TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
 """
 
 
@@ -168,6 +173,18 @@ class WalletStore:
                 c.execute("INSERT INTO wallet_plans VALUES (?, ?, ?, ?) ON CONFLICT(address) DO UPDATE SET "
                           "plan = excluded.plan, note = excluded.note, updated_at = excluded.updated_at",
                           (address.lower(), plan, note, time.time()))
+
+    # ------------------------------------------------------------- network
+    def network_pref(self, address: str) -> Optional[str]:
+        """Hyperliquid network this wallet chose ('testnet' / 'mainnet'), or None if it never chose."""
+        with self._conn() as c:
+            row = c.execute("SELECT network FROM wallet_networks WHERE address = ?", (address.lower(),)).fetchone()
+        return row["network"] if row else None
+
+    def set_network_pref(self, address: str, network: str) -> None:
+        with self._lock, self._conn() as c:
+            c.execute("INSERT INTO wallet_networks VALUES (?, ?, ?) ON CONFLICT(address) DO UPDATE SET "
+                      "network = excluded.network, updated_at = excluded.updated_at", (address.lower(), network, time.time()))
 
     def plans(self) -> list[dict]:
         with self._conn() as c:

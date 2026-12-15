@@ -158,7 +158,9 @@ export function demoPortfolio(now = new Date()) {
       const traded = !future && dr() < 0.62;
       const pnl = traded ? Math.round((dr() - 0.44) * 900 * 100) / 100 : 0;
       const fees = traded ? Math.round(dr() * 12 * 100) / 100 : 0;
-      days.push({ date, pnl, fees, funding: traded ? Math.round((dr() - 0.4) * 6 * 100) / 100 : 0, trades: traded ? 1 + Math.floor(dr() * 3) : 0, future });
+      const funding = traded ? Math.round((dr() - 0.4) * 6 * 100) / 100 : 0;
+      const trades = traded ? 1 + Math.floor(dr() * 3) : 0;
+      days.push({ date, pnl, fees, funding, trades, future, ...demoDayOrders(t, pnl, fees, funding, trades, dr) });
     }
     daily[month] = { month, days };
     month = shiftMonth(month, -1);
@@ -194,6 +196,68 @@ export function demoPortfolio(now = new Date()) {
     costs: { fees: -212.4, funding: 38.15, fee_rate_pct: 0.035 },
     daily,
   };
+}
+
+const DEMO_ALGOS = [['BTC', 'Aurelis Short', 43250], ['ETH', 'Aurelis', 1560], ['BTC', 'Kairon', 44100], ['ETH', null, 1548]];
+
+/** Demo orders for one day whose realized PnL, fees and funding add up to the day's PnL. */
+function demoDayOrders(dayStartUtc, pnl, fees, funding, trades, dr) {
+  if (!trades) return { orders: [], funding_by_coin: [] };
+  const realized = pnl + fees - funding;
+  const orders = [];
+  const closes = Math.max(1, Math.ceil(trades / 2));
+  let left = realized;
+  for (let k = 0; k < trades; k += 1) {
+    const [coin, algo, px0] = DEMO_ALGOS[Math.floor(dr() * DEMO_ALGOS.length)];
+    const isClose = k < closes;
+    const long = dr() < 0.6;
+    const closedPnl = !isClose ? 0 : k === closes - 1 ? left : Math.round(realized / closes * 100) / 100;
+    left -= closedPnl;
+    const size = coin === 'BTC' ? Math.round((0.02 + dr() * 0.1) * 1000) / 1000 : Math.round((0.5 + dr() * 3) * 100) / 100;
+    const price = Math.round(px0 * (1 + (dr() - 0.5) * 0.04) * 100) / 100;
+    const time = dayStartUtc - 7 * 3600e3 + Math.floor((2 + dr() * 20) * 3600e3);
+    const fee = Math.round(fees / trades * 100) / 100;
+    orders.push({
+      oid: Math.floor(dr() * 1e9), time, last_time: time, coin, dir: `${isClose ? 'Close' : 'Open'} ${long ? 'Long' : 'Short'}`,
+      side: (isClose ? !long : long) ? 'BUY' : 'SELL', size, price, notional: size * price, fee, closed_pnl: closedPnl,
+      net: closedPnl - fee, fills: 1 + Math.floor(dr() * 2), taker: dr() < 0.8, liquidation: false, kind: isClose ? 'close' : 'open', algo,
+    });
+  }
+  orders.sort((a, b) => a.time - b.time);
+  return { orders, funding_by_coin: funding ? [{ coin: orders[0].coin, usdc: funding, payments: 1 + Math.floor(dr() * 20) }] : [] };
+}
+
+// ------------------------------------------------------------- day detail
+
+/** Exchange time (ms) as a WIB clock time, e.g. "14:05:32". */
+export function fmtWibTime(ms) {
+  const d = new Date(Number(ms) + WIB_MS);
+  return [d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds()].map((v) => String(v).padStart(2, '0')).join(':');
+}
+
+/** Totals for one calendar day of the daily PnL report. */
+export function dayBreakdown(day = {}) {
+  const orders = day.orders || [];
+  const closes = orders.filter((o) => o.kind !== 'open');
+  const realized = day.realized ?? closes.reduce((a, o) => a + (o.closed_pnl || 0), 0);
+  const fees = day.fees ?? orders.reduce((a, o) => a + (o.fee || 0), 0);
+  const funding = day.funding || 0;
+  const sum = (list) => list.reduce((a, o) => a + (o.net || 0), 0);
+  return {
+    realized, fees, funding, net: day.pnl ?? realized - fees + funding,
+    orders: orders.length, opens: orders.length - closes.length, closes: closes.length,
+    wins: closes.filter((o) => o.net > 0).length, losses: closes.filter((o) => o.net < 0).length,
+    volume: orders.reduce((a, o) => a + (o.notional ?? (o.size || 0) * (o.price || 0)), 0),
+    algoNet: sum(orders.filter((o) => o.algo)), manualNet: sum(orders.filter((o) => !o.algo)),
+    coins: [...new Set(orders.map((o) => o.coin))],
+  };
+}
+
+/** The nearest earlier (dir < 0) or later (dir > 0) day with trades or funding, or null. */
+export function stepActiveDay(days = [], date, dir) {
+  const active = days.filter((d) => !d.future && (d.trades || d.funding)).map((d) => d.date);
+  if (dir < 0) return [...active].reverse().find((d) => d < date) || null;
+  return active.find((d) => d > date) || null;
 }
 
 // ------------------------------------------------------------- live adapter

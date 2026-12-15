@@ -1,0 +1,25 @@
+[Unit]
+Description=Quentra local public quick tunnel (cloudflared -> 127.0.0.1:8090)
+After=network-online.target quentra-local.service
+Wants=network-online.target
+Wants=quentra-local.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/quentra/Quentra
+Environment=PYTHONUNBUFFERED=1
+Environment=HOME=/home/ubuntu
+ExecStart=/usr/bin/python3 /home/ubuntu/quentra/Quentra/scripts/quentra_local_tunnel.py
+Restart=always
+# Back off between attempts: trycloudflare rate-limits new tunnels (HTTP 429).
+RestartSec=30s
+KillMode=mixed
+TimeoutStopSec=25
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

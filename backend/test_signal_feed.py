@@ -53,7 +53,7 @@ def test_feed_lists_active_algos_across_both_assets():
     assert weekly["stop_loss"] is None and weekly["take_profit"] is None
     assert round(weekly["floating_pnl_pct"], 2) == round((78354 - 60000) / 78354 * 100, 2)
     assert active[("ETHUSDT", "pippo-30m-alpha")]["current_price"] == 2100.0
-    assert len(feed["standby"]) == 23  # 14 BTC (incl. Aurelis V2, Aurelis Short, B48 Runner) + 11 ETH - 2 active
+    assert len(feed["standby"]) == 21  # 14 BTC (incl. Aurelis V2, Aurelis Short, B48 Runner) + 9 ETH (incl. B48 Runner) - 2 active
 
 
 def test_engine_broadcasts_are_stamped_with_candle_close_time():

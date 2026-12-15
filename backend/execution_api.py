@@ -35,7 +35,7 @@ def exec_store() -> ExecutionStore:
 def executor() -> Executor:
     global _executor
     if _executor is None:
-        _executor = Executor(exec_store(), wallet_api.store(), wallet_api.network)
+        _executor = Executor(exec_store(), wallet_api.store(), lambda: list(wallet_api.hl_signing.NETWORKS))
     return _executor
 
 
@@ -93,13 +93,13 @@ def _snapshot(address: str, net: str) -> dict:
 @router.get("")
 async def get_execution(request: Request):
     address = wallet_api.require_session(request)
-    return _snapshot(address, wallet_api.network())
+    return _snapshot(address, wallet_api.network_for(address))
 
 
 @router.put("")
 async def put_execution(body: SettingsIn, request: Request):
     address = wallet_api.require_session(request)
-    net = wallet_api.network()
+    net = wallet_api.network_for(address)
     if body.trading_enabled:
         if not execution_enabled(net):
             raise HTTPException(status_code=403, detail=f"Automated execution is not enabled on {net} yet")
@@ -114,7 +114,7 @@ async def put_execution(body: SettingsIn, request: Request):
 @router.put("/algos")
 async def put_algo(body: AlgoIn, request: Request):
     address = wallet_api.require_session(request)
-    net = wallet_api.network()
+    net = wallet_api.network_for(address)
     coin = body.coin.upper()
     catalog = {(a["strategy_id"], a["coin"]): a for a in algo_catalog()}
     algo = catalog.get((body.strategy_id, coin))
@@ -143,7 +143,7 @@ async def put_algo(body: AlgoIn, request: Request):
 @router.post("/close-all")
 async def close_all(request: Request):
     address = wallet_api.require_session(request)
-    net = wallet_api.network()
+    net = wallet_api.network_for(address)
     exec_store().set_settings(address, net, trading_enabled=False)
     exec_store().log(address, net, "settings", "Kill switch: automated trading off, closing Quentra positions")
     results = await executor().close_all(address, net)

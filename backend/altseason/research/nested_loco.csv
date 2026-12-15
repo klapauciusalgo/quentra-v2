@@ -1,0 +1,5 @@
+structure,heldout,chosen,train,heldout_score,heldout_top10_median,heldout_all_settings_median,heldout_max_possible
+WATCH: DOM_dlo365 > a AND ASI30 < b AND BR_usd200_chg30 > c,C1_2017-18,DOM_dlo365 > 8.479 (q0.50) AND ASI30 < 38 (q0.50) AND BR_usd200_chg30 > 4 (q0.60) | persist 2of3 | cool 90,10.62,2.49,2.74,0.0,3.0
+WATCH: DOM_dlo365 > a AND ASI30 < b AND BR_usd200_chg30 > c,C2_2019-21,DOM_dlo365 > 8.479 (q0.50) AND ASI30 < 24 (q0.30) AND BR_usd200_chg30 > 4 (q0.60) | persist 2of3 | cool 30,5.8,4.91,4.56,-0.5,11.0
+WATCH: DOM_dlo365 > a AND ASI30 < b AND BR_usd200_chg30 > c,C3_2022-24,DOM_dlo365 > 9.88 (q0.60) AND ASI30 < 30 (q0.40) AND BR_usd200_chg30 > 4 (q0.60) | persist 1of1 | cool 60,12.25,0.79,1.17,0.0,3.0
+WATCH: DOM_dlo365 > a AND ASI30 < b AND BR_usd200_chg30 > c,C4_2025-26,DOM_dlo365 > 8.479 (q0.50) AND ASI30 < 38 (q0.50) AND BR_usd200_chg30 > 4 (q0.60) | persist 2of3 | cool 90,12.94,0.18,0.23,0.0,1.0

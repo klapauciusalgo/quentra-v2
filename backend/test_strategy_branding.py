@@ -23,7 +23,7 @@ EXPECTED_NAMES = {
 
 
 # Experimental strategies that only exist on BTC.
-BTC_ONLY = {"pippo-30m-alpha-short", "pippo-30m-alpha-v2", "b48-1h-breakout-runner"}
+BTC_ONLY = {"pippo-30m-alpha-short", "pippo-30m-alpha-v2", "pippo-30m-short-v2-a", "pippo-30m-short-v2-b", "pippo-30m-short-v2-c"}
 
 
 def test_branding_catalog_is_complete_and_stable():

@@ -8,8 +8,9 @@ import StrategyDetail from './components/StrategyDetail';
 import RiskCalculator from './components/RiskCalculator';
 import SignalRadar from './components/SignalRadar';
 import { playRetroSound } from './utils/formatters';
-import { Bell, BarChart3, Compass, ShieldCheck, Grid, Wallet } from 'lucide-react';
+import { Bell, BarChart3, Compass, ShieldCheck, Grid, Wallet, Orbit } from 'lucide-react';
 import PortfolioDashboard from './components/portfolio/PortfolioDashboard';
+import AltseasonDashboard from './components/altseason/AltseasonDashboard';
 import { API_BASE, getWsUrl } from './config';
 import {
   eventFromWsMessage,
@@ -1196,6 +1197,17 @@ function TradingApp() {
             <button
               onClick={() => {
                 playRetroSound('select');
+                setActiveView('altseason');
+              }}
+              className={`apple-segmented-item flex-1 sm:flex-none justify-center ${activeView === 'altseason' ? 'active' : ''}`}
+            >
+              <Orbit className="w-3.5 h-3.5" />
+              <span className="sm:hidden">Alts</span>
+              <span className="hidden sm:inline">Altseason</span>
+            </button>
+            <button
+              onClick={() => {
+                playRetroSound('select');
                 setActiveView('chart');
               }}
               className={`apple-segmented-item flex-1 sm:flex-none justify-center ${activeView === 'chart' ? 'active' : ''}`}
@@ -1338,6 +1350,12 @@ function TradingApp() {
         {activeView === 'portfolio' && (
           <section>
             <PortfolioDashboard />
+          </section>
+        )}
+
+        {activeView === 'altseason' && (
+          <section>
+            <AltseasonDashboard />
           </section>
         )}
 

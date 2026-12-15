@@ -1,0 +1,12 @@
+strategy,switches,time_in_alts,final_x,cagr,maxdd
+"signal -> EW top-50 alt basket, else BTC",24,0.215,36.4,48.0,-85.5
+"signal -> ETH, else BTC",24,0.215,69.75,58.9,-81.4
+"signal -> TOTAL3 idx, else BTC",24,0.215,35.8,47.8,-85.2
+buy & hold BTC,0,,8.01,25.5,-83.2
+buy & hold EW top-50 alt basket,0,,0.06,-26.4,-99.2
+buy & hold ETH,0,,4.1,16.6,-94.0
+buy & hold TOTAL3 idx,0,,0.54,-6.5,-95.3
+C1_2017-18: signal->ETH 1.71x | signal->EW50 1.57x | BTC 0.65x,4,0.271,,,
+C2_2019-21: signal->ETH 26.13x | signal->EW50 21.22x | BTC 12.17x,10,0.274,,,
+C3_2022-24: signal->ETH 1.74x | signal->EW50 1.84x | BTC 1.96x,8,0.219,,,
+C4_2025-26: signal->ETH 0.84x | signal->EW50 0.56x | BTC 0.48x,2,0.084,,,

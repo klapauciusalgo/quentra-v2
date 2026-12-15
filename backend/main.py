@@ -16,7 +16,7 @@ import logging
 import re
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 from contextlib import asynccontextmanager
 from typing import Any, Optional
 
@@ -530,6 +530,9 @@ from position_api import router as position_router
 app.include_router(position_router)
 from order_api import router as order_router
 app.include_router(order_router)
+# Altseason early-warning dashboard (public, read-only research snapshot).
+from altseason_api import router as altseason_router
+app.include_router(altseason_router)
 
 # Enable CORS for frontend Vite development & production
 app.add_middleware(
@@ -842,10 +845,14 @@ def enrich_strategy_with_live(s: dict, symbol: str = "BTCUSDT") -> dict:
     if model.position_status == "OPEN" and model.entry_price > 0:
         live_price = binance_manager.get_ticker(sym).get("price") or live_signal_engine.get_last_price(sym) or model.entry_price
         if model.direction == "LONG":
-            flt_gross = ((live_price - model.entry_price) / model.entry_price) * 100.0
+            price_ret = (live_price - model.entry_price) / model.entry_price
         else:
-            flt_gross = ((model.entry_price - live_price) / model.entry_price) * 100.0
-        flt_net = flt_gross - 0.18 # roundtrip commission
+            price_ret = (model.entry_price - live_price) / model.entry_price
+        # Same convention as a close (live_signal_engine._close_trade): a
+        # fractional (vol-sized) position scales the move and the round-trip fee.
+        size = float(getattr(model, "position_size", 1.0) or 1.0)
+        flt_gross = size * price_ret * 100.0
+        flt_net = size * (price_ret - 0.0018) * 100.0
 
         last_trade_no += 1
         active_trade = {
@@ -861,6 +868,10 @@ def enrich_strategy_with_live(s: dict, symbol: str = "BTCUSDT") -> dict:
             "exit_reason": f"Active Signal ({'BE Locked' if model.be_active else 'Trailing'})",
             "be_activated": model.be_active,
             "status": "OPEN",
+            "position_size": round(size, 4),
+            # Mark-to-market at the live price: net/gross returns are unrealized.
+            "unrealized": True,
+            "marked_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"),
             "stop_loss": model.current_sl,
             "take_profit": model.target_tp,
             "is_active": True
@@ -1296,19 +1307,28 @@ async def get_hyperliquid_portfolio(
     address: Optional[str] = Query(default=None, description="Account address (0x...); defaults to the signed-in wallet"),
     period: str = Query(default="month", description="day | week | month | allTime"),
     month: Optional[str] = Query(default=None, description="Calendar month for daily PnL, YYYY-MM (UTC)"),
+    network: Optional[str] = Query(default=None, description="testnet | mainnet (default: the signed-in wallet's network)"),
 ):
     """Read-only portfolio report for a Hyperliquid account (public info API, no keys).
 
-    Uses the same network as wallet connections (QUENTRA_HL_NETWORK, testnet by default).
+    The signed-in wallet's own report uses the network it chose (PUT /api/wallet/network).
     """
     import wallet_api
     from hyperliquid_info import HyperliquidError, normalize_address
     import portfolio_report
     from portfolio_report import PERIODS, build_report, month_bounds
 
-    network = wallet_api.network()
+    requested = network
     if address is None:
         address = wallet_api.require_session(request)
+        network = wallet_api.network_for(address)
+    else:
+        network = wallet_api.network()
+    if requested is not None:
+        requested = requested.strip().lower()
+        if requested not in ("testnet", "mainnet"):
+            raise HTTPException(status_code=422, detail="network must be testnet or mainnet")
+        network = requested
     try:
         addr = normalize_address(address)
     except ValueError as exc:
@@ -1341,6 +1361,11 @@ async def get_hyperliquid_portfolio(
         label_algos(report["positions"], addr, network)
     except Exception:
         logger.exception("Could not label algo positions")
+    try:
+        from position_api import label_daily_orders
+        label_daily_orders(report.get("daily") or {}, addr, network)
+    except Exception:
+        logger.exception("Could not label daily orders")
     return report
 
 

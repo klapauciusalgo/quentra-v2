@@ -27,6 +27,8 @@ import AlgoVsBtcVisualizer from './AlgoVsBtcVisualizer';
 import { LockedParameters, LockedThesis, ProTag } from './LockedRules';
 import { buildYoyComparison, toggleCompare, MAX_COMPARE_ALGOS } from '../utils/yoyCompare';
 import MonthlyPerformance from './MonthlyPerformance';
+import { LiveChip, OpenBreakdown, OpenPositionBanner } from './OpenPositionBits';
+import { openTrades as openTradesOf } from '../utils/monthlyPerformance';
 import TradeDrawdownPanel from './TradeDrawdownPanel';
 import { summarizeExcursions, excursionFor } from '../utils/tradeExcursion';
 
@@ -51,6 +53,8 @@ export default function StrategyDetail({
   const [marketPeriodDd, setMarketPeriodDd] = useState(null);
   const [excursions, setExcursions] = useState(null);
   const [excursionState, setExcursionState] = useState('idle'); // idle, loading, ready, locked, error
+  const [includeOpen, setIncludeOpen] = useState(true); // mark open positions into YoY / monthly
+  const [markRefreshing, setMarkRefreshing] = useState(false);
   const canRenderRestricted = Boolean(
     strategy?.entitlements?.strategy_logic === true
       && strategy?.entitlements?.execution_parameters === true
@@ -145,6 +149,33 @@ export default function StrategyDetail({
     setExcursionState('idle');
   }, [isOpen, strategyId, selectedAsset]);
 
+  // Re-mark open positions at the live price every 60 s while the YoY tab is
+  // visible. Silent: keeps the current view, only swaps in fresh trade data.
+  const hasOpenTrade = (strategy?.trades || []).some((t) => String(t?.status || '').toUpperCase() === 'OPEN');
+  useEffect(() => {
+    if (!isOpen || !strategyId || activeTab !== 'yearly' || !hasOpenTrade) return undefined;
+    let cancelled = false;
+    const headers = session?.access_token ? { Authorization: `Bearer ${session.access_token}` } : undefined;
+    const refresh = () => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      setMarkRefreshing(true);
+      fetch(`/api/strategies/${strategyId}?symbol=${selectedAsset}`, { headers })
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (!cancelled && data?.id === strategyId && data.entitlements) setStrategy(data);
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (!cancelled) setMarkRefreshing(false);
+        });
+    };
+    const id = setInterval(refresh, 60000);
+    return () => {
+      cancelled = true;
+      clearInterval(id);
+    };
+  }, [isOpen, strategyId, selectedAsset, activeTab, hasOpenTrade, session?.access_token]);
+
   // Buy-and-hold yearly returns of the asset (public data).
   useEffect(() => {
     if (!isOpen) return undefined;
@@ -179,10 +210,13 @@ export default function StrategyDetail({
   const compareAlgos = compareIds
     .map((id) => compareOptions.find((s) => s.id === id))
     .filter(Boolean);
+  const openPositions = useMemo(() => openTradesOf(trades), [trades]);
+  const hasOpen = openPositions.length > 0;
+  const markOpen = includeOpen && hasOpen;
   const yoy = useMemo(
-    () => buildYoyComparison(yearly, marketYearly, compareAlgos, trades),
+    () => buildYoyComparison(yearly, marketYearly, compareAlgos, trades, markOpen),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [yearly, marketYearly, compareIds.join('|'), catalogStrategies, trades],
+    [yearly, marketYearly, compareIds.join('|'), catalogStrategies, trades, markOpen],
   );
 
   const totalReturn = m.total_return_pct ?? strategy?.total_return_pct ?? 0;
@@ -493,6 +527,19 @@ export default function StrategyDetail({
                     </div>
                   )}
 
+                  {hasOpen && (
+                    <OpenPositionBanner
+                      trades={openPositions}
+                      include={includeOpen}
+                      onToggle={() => {
+                        playRetroSound('blip');
+                        setIncludeOpen((v) => !v);
+                      }}
+                      assetLabel={assetLabel}
+                      refreshing={markRefreshing}
+                    />
+                  )}
+
                   <div className="overflow-x-auto rounded-2xl border border-black/[0.08] dark:border-white/[0.08] bg-black/[0.01] dark:bg-white/[0.02]">
                     <table className="w-full text-left text-xs border-collapse">
                       <thead>
@@ -523,9 +570,11 @@ export default function StrategyDetail({
                             <tr key={row.year} className="hover:bg-black/[0.02] dark:hover:bg-white/[0.04] transition-colors">
                               <td className="p-3.5 font-semibold text-apple-text font-mono">
                                 {row.year}{row.ytd ? <span className="ml-1 text-[10px] text-apple-muted font-normal">YTD</span> : null}
+                                {row.openReturn !== null ? <LiveChip className="ml-1.5" /> : null}
                               </td>
                               <td className="p-3.5 text-right font-semibold font-mono tabular-nums">
                                 {row.algoReturn === null ? <span className="text-apple-dim">—</span> : cell(row.algoReturn, 'algo')}
+                                <OpenBreakdown realized={row.realized} open={row.openReturn} />
                               </td>
                               <td className="p-3.5 text-right font-mono tabular-nums text-apple-red/90">
                                 {row.dd === null ? <span className="text-apple-dim">—</span> : formatPercent(row.dd)}
@@ -546,8 +595,11 @@ export default function StrategyDetail({
                               ))}
                               <td className="p-3.5 text-right text-apple-text font-mono tabular-nums">{row.stats ? `${row.stats.win_rate || 0}%` : '—'}</td>
                               <td className="p-3.5 text-right text-apple-cyan font-semibold font-mono tabular-nums">{row.stats ? `${row.stats.profit_factor || 0}x` : '—'}</td>
-                              <td className="p-3.5 text-right text-apple-muted font-mono tabular-nums">{row.stats ? row.stats.trades || 0 : '—'}</td>
-                              <td className="p-3.5 text-right text-apple-dim font-mono tabular-nums">
+                              <td className="p-3.5 text-right text-apple-muted font-mono tabular-nums">
+                                {row.stats ? row.stats.trades || 0 : row.openTrades.length ? 0 : '—'}
+                                {row.openTrades.length ? <div className="whitespace-nowrap text-[10px] text-apple-green">+{row.openTrades.length} open</div> : null}
+                              </td>
+                              <td className="p-3.5 text-right text-apple-dim font-mono tabular-nums whitespace-nowrap">
                                 {row.stats ? `${row.stats.wins || 0}W / ${row.stats.losses || 0}L` : '—'}
                               </td>
                             </tr>
@@ -559,6 +611,11 @@ export default function StrategyDetail({
                           <td className="p-3.5 font-semibold text-apple-text">Total</td>
                           <td className={`p-3.5 text-right font-bold font-mono tabular-nums ${yoy.summary.algoTotal >= 0 ? 'text-apple-green' : 'text-apple-red'}`}>
                             {formatPercent(yoy.summary.algoTotal)}
+                            {yoy.summary.openCount ? (
+                              <div className="mt-0.5 whitespace-nowrap text-[10px] font-normal text-apple-muted">
+                                <span className={yoy.summary.realizedTotal >= 0 ? 'text-apple-green/90' : 'text-apple-red/90'}>{formatPercent(yoy.summary.realizedTotal)}</span> realized
+                              </div>
+                            ) : null}
                           </td>
                           <td className="p-3.5 text-right font-mono tabular-nums text-apple-red font-semibold" title="Max drawdown of the full trade history">
                             {formatPercent(maxDrawdown)}
@@ -590,6 +647,9 @@ export default function StrategyDetail({
                   </div>
                   <p className="text-[10px] text-apple-dim">
                     &quot;vs {assetLabel}&quot; = algo return minus {assetLabel} return for that year. Max DD = deepest peak-to-trough fall of the algo&apos;s compounded closed trades in the period; {assetLabel} DD uses daily closes from the period&apos;s first open. Totals compound the yearly returns; the buy &amp; hold total covers only the years this algo traded.
+                    {hasOpen ? (includeOpen
+                      ? ' LIVE rows add the open position, marked to market at the live price after fees, to its entry year; the figure moves until the position closes. Win rate, profit factor and W / L count closed trades only.'
+                      : ' The open position is excluded: figures show closed trades only.') : ''}
                   </p>
 
                   <div className="border-t border-black/[0.06] dark:border-white/[0.08] pt-5">
@@ -600,6 +660,7 @@ export default function StrategyDetail({
                       selectedAsset={selectedAsset}
                       compareAlgos={compareAlgos}
                       yearlyMarket={marketYearly}
+                      includeOpen={markOpen}
                     />
                   </div>
                 </div>

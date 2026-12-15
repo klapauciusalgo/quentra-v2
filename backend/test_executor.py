@@ -360,3 +360,38 @@ def test_stale_signals_are_not_reported_as_missed(env):
     store.set_settings(ADDR, "testnet", trading_enabled=False)
     run(exe.handle(entry(age=3600)))
     assert store.missed_signals(ADDR, "testnet", since=0) == []
+
+
+def test_one_signal_trades_each_network_with_its_own_wallets_and_exchange(tmp_path, monkeypatch):
+    monkeypatch.delenv("QUENTRA_EXECUTION", raising=False)
+    wallets = WalletStore(db_path=tmp_path / "w.db", key_file=tmp_path / "k.key")
+    store = ExecutionStore(tmp_path / "w.db")
+    T, M = "0x" + "a1" * 20, "0x" + "b2" * 20
+    for addr, net, key in ((T, "testnet", "0x" + "11" * 32), (M, "mainnet", "0x" + "22" * 32)):
+        wallets.activate_agent(wallets.create_pending_agent(addr, net, "0xAgent" + net, key, 1, 1))
+        store.set_settings(addr, net, trading_enabled=True, max_slippage_bps=100)
+        store.set_algo(addr, net, "pippo-30m-alpha", "BTC", enabled=True, alloc_usd=1000, leverage=2)
+    venues = {"testnet": FakeExchange(mid=50_000.0), "mainnet": FakeExchange(mid=50_100.0)}
+    exe = Executor(store, wallets, lambda: ["testnet", "mainnet"], exchange_factory=lambda net: venues[net], clock=lambda: NOW)
+
+    monkeypatch.delenv("QUENTRA_EXECUTION_MAINNET", raising=False)   # mainnet off: testnet only
+    assert exe.networks() == ["testnet"]
+    run(exe.handle(entry(entry_time="t1")))
+    assert [c[0] for c in venues["testnet"].calls].count("market") == 1 and venues["mainnet"].calls == []
+    assert store.open_position(M, "mainnet", "pippo-30m-alpha", "BTC") is None
+
+    monkeypatch.setenv("QUENTRA_EXECUTION_MAINNET", "1")
+    assert exe.networks() == ["testnet", "mainnet"]
+    exit_ev = {"type": "SIGNAL_EXIT", "asset": "BTCUSDT", "strategy_id": "pippo-30m-alpha", "event_time": iso(NOW - 30), "trade": {}}
+    run(exe.handle(exit_ev))                                           # closes the testnet position
+    run(exe.handle(entry(entry_time="t2")))                            # both networks open
+    m_pos = store.open_position(M, "mainnet", "pippo-30m-alpha", "BTC")
+    t_pos = store.open_position(T, "testnet", "pippo-30m-alpha", "BTC")
+    assert m_pos and t_pos and m_pos["entry_px"] == 50_100.0 and t_pos["entry_px"] == 50_000.0
+    assert store.open_position(T, "mainnet", "pippo-30m-alpha", "BTC") is None   # wallets never cross networks
+    assert any(r["action"] == "open" for r in store.recent_log(M, "mainnet"))
+    assert not any(r["action"] == "open" for r in store.recent_log(M, "testnet"))
+    # reconcile covers both networks: the algo is flat now, so both positions close
+    closed = run(exe.reconcile(lambda sid, coin: ("FLAT", None), min_age_s=0))
+    assert closed == 2
+    assert store.open_position(M, "mainnet", "pippo-30m-alpha", "BTC") is None

@@ -69,3 +69,6 @@ export const getOpenOrders = () => call('/orders');
 export const cancelOrder = (coin, oid) => call(`/orders/${encodeURIComponent(coin)}/${encodeURIComponent(oid)}`, { method: 'DELETE' });
 /** Cancels resting limit orders only (TP/SL stay); coin null = every coin. */
 export const cancelAllOrders = (coin = null) => call('/orders/cancel-all', { method: 'POST', body: { coin } });
+
+/** Switch the signed-in wallet between Hyperliquid testnet and mainnet. Returns the new /me payload. */
+export const setWalletNetwork = (network) => call('/network', { method: 'PUT', body: { network } });

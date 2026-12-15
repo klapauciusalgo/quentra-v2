@@ -32,11 +32,16 @@ test('calendar is accessible and month navigation is bounded by available data',
   assert.match(cal, /label="Previous month"/);
   assert.match(cal, /disabled=\{!canPrev\}/);
   assert.match(cal, /disabled=\{!canNext\}/);
+  // clicking a day opens its trade list, with keyboard stepping and close
+  assert.match(cal, /<DayDetail/);
+  assert.match(cal, /label="Previous active day"/);
+  assert.match(cal, /label="Close day details"/);
+  assert.match(cal, /e.key === 'Escape'/);
 });
 
 test('wallet connect card explains agent permissions and never asks for keys', () => {
   const card = read('portfolio', 'WalletConnectCard.jsx');
-  assert.match(dash, /<WalletConnectCard onSession=\{setSession\} \/>/);
+  assert.match(dash, /<WalletConnectCard onSession=\{setSession\} network=\{session\?\.network\} \/>/);
   assert.match(card, /Withdraw or transfer your funds/);
   assert.match(card, /No transaction, no gas/);
   assert.doesNotMatch(card, /private[_ ]?key\s*[:=]/i);

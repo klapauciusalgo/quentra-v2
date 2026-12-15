@@ -31,6 +31,7 @@ SUPPORTED_TIMEFRAMES = ("30m", "1h", "4h", "1d", "1w")
 CANDLE_SECONDS = {"30m": 1800, "1h": 3600, "4h": 14400, "1d": 86400, "1w": 604800}
 # When several timeframes close at the same instant, higher timeframes are
 # applied first so lower-timeframe rules see the freshly closed regime bar.
+ETH_EXCLUDED_STRATEGIES = ("pippo-30m-short-v2-a", "pippo-30m-short-v2-b", "pippo-30m-short-v2-c")
 CATCH_UP_TF_ORDER = {"1w": 0, "1d": 1, "4h": 2, "1h": 3, "30m": 4}
 MAX_LIVE_GAP_BARS = 1000
 
@@ -986,6 +987,12 @@ def create_strategy_catalog(symbol: str = "BTCUSDT") -> Dict[str, StrategyModel]
                 ordered["pippo-30m-alpha-v2"] = v2
         catalog = ordered
 
+    if sym == "ETHUSDT":
+        # The short v2 algos (Noxara, Velora, Sorevia) run on BTC only: on ETH all
+        # three lost money since 2020 and were removed from the ETH catalog.
+        for sid in ETH_EXCLUDED_STRATEGIES:
+            catalog.pop(sid, None)
+
     if sym == "BTCUSDT":
         # Breakout Runner B48 (BTC only, cursor-btc docs/b48_rules.md): 1H close
         # crossing the 48-hour high (Donchian, current candle excluded) with the
@@ -1015,6 +1022,30 @@ def create_strategy_catalog(symbol: str = "BTCUSDT") -> Dict[str, StrategyModel]
                     "be_pct": 0.0,
                     "exit": "daily_sma50",
                 },
+            },
+            symbol=sym,
+        )
+
+    if sym == "ETHUSDT":
+        # B48 Runner on ETH (cursor-btc data/backtest/b48_eth_opt/VERDICT.md): the BTC
+        # entry, regime and normal-mode exits, but no strong-bull mode (on ETH it was
+        # the source of the drawdown) and a 45% volatility target.
+        catalog["b48-1h-breakout-runner"] = StrategyModel(
+            strat_id="b48-1h-breakout-runner",
+            name="B48 Runner",
+            tf="1h",
+            direction="LONG",
+            config={
+                "entry": "donchian",
+                "entry_hours": 48,
+                "floor_hours": 168,
+                "sl_pct": 0.05,
+                "be_pct": 0.025,
+                "tp_pct": 0.0,
+                "regime": "4h_sma111_and_1h_ema50",
+                "mom30_min": -0.10,
+                "vol_target": 0.45,
+                "vol_lookback_days": 30,
             },
             symbol=sym,
         )

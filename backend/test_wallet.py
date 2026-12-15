@@ -186,8 +186,9 @@ def test_hyperliquid_rejection_keeps_agent_pending(wstore):
 
 
 def test_must_deposit_error_is_explained():
-    assert "no Hyperliquid testnet account" in wallet_api._friendly_hl_error(
-        "Must deposit before performing actions. User: 0x31990dea73831ef602b1957ff8748a92e874330a")
+    msg = "Must deposit before performing actions. User: 0x31990dea73831ef602b1957ff8748a92e874330a"
+    assert "no Hyperliquid testnet account" in wallet_api._friendly_hl_error(msg, "testnet")
+    assert "no Hyperliquid account" in wallet_api._friendly_hl_error(msg, "mainnet")
 
 
 # ------------------------------------------------- terminal-wide wallet login
@@ -361,3 +362,70 @@ def test_manage_plans_cli(wstore, monkeypatch, capsys):
     assert manage_plans.main(["list"]) == 0 and ADDR in capsys.readouterr().out
     assert manage_plans.main(["regular", ADDR]) == 0 and wstore.plan(ADDR) == "regular"
     assert manage_plans.main(["pro", "nope"]) == 2
+
+
+# ------------------------------------------------------ testnet / mainnet
+def test_each_wallet_picks_its_network_and_agents_stay_per_network(wstore, monkeypatch):
+    pytest.importorskip("eth_account")
+    from eth_account import Account
+    from eth_account.messages import encode_defunct, encode_typed_data
+
+    monkeypatch.delenv("QUENTRA_HL_NETWORK", raising=False)
+    monkeypatch.setenv("QUENTRA_EXECUTION_MAINNET", "1")
+    hosts = []
+
+    def handler(req):
+        hosts.append((req.url.host, req.url.path))
+        return httpx.Response(200, json={"status": "ok", "response": {"type": "default"}})
+
+    client, _ = make_client(wstore, handler=handler)
+    user = Account.create()
+    address = user.address.lower()
+    # not signed in: the server default, and the switch needs a session
+    me = client.get("/api/wallet/me").json()
+    assert me["network"] == "testnet" and set(me["networks"]) == {"testnet", "mainnet"}
+    assert client.put("/api/wallet/network", json={"network": "mainnet"}).status_code == 401
+    cfg = client.get("/api/wallet/config").json()
+    assert cfg["default_network"] == "testnet" and cfg["networks"]["mainnet"]["app_url"] == "https://app.hyperliquid.xyz"
+
+    ch = client.post("/api/wallet/challenge", json={"address": user.address, "chain_id": 42161}).json()
+    sig = user.sign_message(encode_defunct(text=ch["message"])).signature.hex()
+    client.post("/api/wallet/verify", json={"address": user.address, "nonce": ch["nonce"], "signature": "0x" + sig.removeprefix("0x")})
+
+    def approve():
+        typed = client.post("/api/wallet/agent/prepare", json={"chain_id": 42161}).json()["typed_data"]
+        good = user.sign_message(encode_typed_data(full_message=typed)).signature.hex()
+        r = client.post("/api/wallet/agent/approve", json={"signature": "0x" + good.removeprefix("0x")})
+        assert r.status_code == 200, r.text
+        return typed
+
+    t_typed = approve()
+    assert t_typed["message"]["hyperliquidChain"] == "Testnet" and hosts[-1] == ("api.hyperliquid-testnet.xyz", "/exchange")
+
+    assert client.put("/api/wallet/network", json={"network": "devnet"}).status_code == 422
+    r = client.put("/api/wallet/network", json={"network": "MAINNET"})
+    assert r.status_code == 200 and r.json()["network"] == "mainnet"
+    me = r.json()
+    assert me["agent"] is None                                   # nothing approved on mainnet yet
+    assert me["networks"]["testnet"]["agent"] == "active" and me["networks"]["mainnet"]["agent"] is None
+    assert me["networks"]["mainnet"]["execution_available"] is True
+
+    m_typed = approve()
+    assert m_typed["message"]["hyperliquidChain"] == "Mainnet" and hosts[-1] == ("api.hyperliquid.xyz", "/exchange")
+    t_agent, m_agent = wstore.active_agent(address, "testnet"), wstore.active_agent(address, "mainnet")
+    assert t_agent and m_agent and t_agent["agent_address"] != m_agent["agent_address"]
+    assert client.get("/api/wallet/config").json()["network"] == "mainnet"
+
+    # revoking on mainnet leaves the testnet agent alone; the choice persists across sign-ins
+    assert client.post("/api/wallet/agent/revoke").json() == {"revoked": 1, "network": "mainnet", "app_url": "https://app.hyperliquid.xyz"}
+    assert wstore.active_agent(address, "testnet") is not None
+    assert wallet_api.network_for(address) == "mainnet" and wallet_api.network_for("0x" + "ee" * 20) == "testnet"
+    client.put("/api/wallet/network", json={"network": "testnet"})
+    assert client.get("/api/wallet/me").json()["agent"]["status"] == "active"
+
+
+def test_mainnet_reports_execution_unavailable_until_enabled(wstore, monkeypatch):
+    monkeypatch.delenv("QUENTRA_EXECUTION_MAINNET", raising=False)
+    client, _ = make_client(wstore)
+    nets = client.get("/api/wallet/config").json()["networks"]
+    assert nets["testnet"]["execution_available"] is True and nets["mainnet"]["execution_available"] is False

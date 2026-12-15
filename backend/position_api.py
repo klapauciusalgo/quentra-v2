@@ -195,6 +195,57 @@ def label_algos(positions: list[dict], addr: str, net: str, store: Optional[Exec
     return positions
 
 
+def label_daily_orders(daily: dict, addr: str, net: str, store: Optional[ExecutionStore] = None) -> dict:
+    """Name the algo behind each order in the daily PnL breakdown (None = placed manually)."""
+    store = store or execution_api.exec_store()
+    oids = store.algo_order_ids(addr, net)
+    history = None
+    try:
+        names = {a["strategy_id"]: a["name"] for a in execution_api.algo_catalog()}
+    except Exception:  # engine not loaded (tests, startup)
+        names = {}
+    for day in daily.get("days", []):
+        for o in day.get("orders", []):
+            sid = oids.get(int(o["oid"])) if o.get("oid") is not None else None
+            if sid is None:
+                if history is None:
+                    history = store.algo_order_events(addr, net)
+                sid = _match_algo_fill(o, history)
+            o["algo"] = names.get(sid, sid) if sid else None
+    return daily
+
+
+FILL_LOG_TOLERANCE_S = 120
+
+
+def _match_algo_fill(order: dict, history: list[dict]) -> Optional[str]:
+    """Strategy behind a fill without a recorded order id, or None if it was manual.
+
+    1. The executor logged an entry/exit on the same coin within two minutes of the fill.
+    2. A closing fill on the coin while an algo position was open (e.g. its exchange stop).
+    """
+    t = int(order.get("time", 0)) / 1000
+    coin, closing = order.get("coin"), order.get("kind") != "open"
+    want = ("close", "partial") if closing else ("open",)
+    best = None
+    for h in history:
+        if h["kind"] == "event" and h["coin"] == coin and h["action"] in want:
+            gap = abs(h["created_at"] - t)
+            if gap <= FILL_LOG_TOLERANCE_S and (best is None or gap < best[0]):
+                best = (gap, h["strategy_id"])
+    if best:
+        return best[1]
+    if closing:
+        d = str(order.get("dir", "")).lower()
+        for h in history:
+            if h["kind"] != "span" or h["coin"] != coin or h["side"].lower() not in d:
+                continue
+            end = (h["closed_at"] or float("inf")) + FILL_LOG_TOLERANCE_S
+            if h["opened_at"] <= t <= end:
+                return h["strategy_id"]
+    return None
+
+
 # ----------------------------------------------------------------- HTTP
 _manager: Optional[PositionManager] = None
 
@@ -223,7 +274,7 @@ class CloseIn(BaseModel):
 
 def _trading_context(request: Request) -> tuple[str, str, str]:
     address = wallet_api.require_session(request)
-    net = wallet_api.network()
+    net = wallet_api.network_for(address)
     if not execution_enabled(net):
         raise HTTPException(status_code=403, detail=f"Trading from Quentra is not enabled on {net} yet")
     agent = wallet_api.store().active_agent(address, net)

@@ -1,0 +1,57 @@
+{
+ "watch": {
+  "conds": [
+   [
+    "DOM_dlo365",
+    ">",
+    0.5
+   ],
+   [
+    "ASI30",
+    "<",
+    0.4
+   ],
+   [
+    "BR_usd200_chg30",
+    ">",
+    0.6
+   ]
+  ],
+  "pers": 0,
+  "cool": 90
+ },
+ "confirm": {
+  "conds": [
+   [
+    "DOM_dlo365",
+    ">",
+    0.5
+   ],
+   [
+    "ASI30",
+    "<",
+    0.4
+   ],
+   [
+    "BR_usd200_chg30",
+    ">",
+    0.6
+   ]
+  ],
+  "pers": 0,
+  "cool": 60,
+  "recent_watch_days": 90,
+  "plus": [
+   [
+    "ASI14_chg7",
+    ">",
+    0.6
+   ]
+  ]
+ },
+ "trade": {
+  "stage": "watch",
+  "mode": "hold",
+  "hold": 60
+ }
+}

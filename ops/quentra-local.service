@@ -1,0 +1,22 @@
+[Unit]
+Description=Quentra local instance (FastAPI backend + frontend on 127.0.0.1:8090)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/home/ubuntu/quentra/Quentra/backend
+Environment=PYTHONUNBUFFERED=1
+Environment=QUENTRA_LOCAL_ADMIN=0
+ExecStart=/usr/bin/python3 -m uvicorn main:app --host 127.0.0.1 --port 8090
+Restart=always
+RestartSec=5s
+KillMode=mixed
+TimeoutStopSec=15
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

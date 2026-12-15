@@ -187,6 +187,38 @@ class ExecutionStore:
                              (address, network, since, limit)).fetchall()
         return [dict(r, ok=bool(r["ok"]), data=json.loads(r["data"]) if r["data"] else None) for r in rows]
 
+    def algo_order_ids(self, address: str, network: str) -> dict[int, str]:
+        """Exchange order id -> strategy id for every order Quentra placed for this wallet (entries, exits, stops)."""
+        out: dict[int, str] = {}
+        with self._conn() as c:
+            rows = c.execute("SELECT strategy_id, data FROM exec_log WHERE address = ? AND network = ? AND strategy_id IS NOT NULL "
+                             "AND data LIKE '%\"oid\"%'", (address, network)).fetchall()
+            stops = c.execute("SELECT strategy_id, sl_oid FROM algo_positions WHERE address = ? AND network = ? AND sl_oid IS NOT NULL",
+                              (address, network)).fetchall()
+        for r in rows:
+            try:
+                oid = json.loads(r["data"]).get("oid")
+            except (TypeError, ValueError):
+                continue
+            if oid is not None:
+                out[int(oid)] = r["strategy_id"]
+        for r in stops:
+            out[int(r["sl_oid"])] = r["strategy_id"]
+        return out
+
+    def algo_order_events(self, address: str, network: str) -> list[dict]:
+        """Successful algo entries/exits (time, strategy, coin, action) plus algo position lifetimes.
+
+        Used to attribute fills whose exchange order id was not recorded (exits logged before
+        order ids were stored, and exchange-side stop fills)."""
+        with self._conn() as c:
+            events = c.execute("SELECT created_at, strategy_id, coin, action FROM exec_log WHERE address = ? AND network = ? "
+                               "AND ok = 1 AND strategy_id IS NOT NULL AND action IN ('open', 'close', 'partial')",
+                               (address, network)).fetchall()
+            spans = c.execute("SELECT strategy_id, coin, side, opened_at, closed_at FROM algo_positions WHERE address = ? AND network = ?",
+                              (address, network)).fetchall()
+        return [dict(r, kind="event") for r in events] + [dict(r, kind="span") for r in spans]
+
     def recent_log(self, address: str, network: str, limit: int = 30) -> list[dict]:
         with self._conn() as c:
             rows = c.execute("SELECT * FROM exec_log WHERE address = ? AND network = ? ORDER BY id DESC LIMIT ?",

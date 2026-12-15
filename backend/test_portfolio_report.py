@@ -48,3 +48,56 @@ def test_daily_buckets_use_wib_days():
     # 2026-11-30 17:30 UTC = 2026-12-01 00:30 WIB -> belongs to December.
     early = [{"time": 1796059800000, "oid": 10, "dir": "Close Long", "closedPnl": "3", "fee": "0"}]
     assert daily_pnl("2026-12", early, [], now_ms=t)["days"][0]["pnl"] == 3
+
+
+def test_daily_lists_each_order_once_with_partial_fills_merged():
+    t = 1796083200000  # 2026-12-01T00:00Z = 07:00 WIB
+    fills = [
+        {"time": t + 3000, "oid": 2, "coin": "ETH", "dir": "Close Long", "side": "A", "sz": "1", "px": "2100", "closedPnl": "100", "fee": "0.5", "crossed": True},
+        {"time": t + 1000, "oid": 1, "coin": "ETH", "dir": "Open Long", "side": "B", "sz": "1", "px": "2000", "closedPnl": "0", "fee": "0.4"},
+        {"time": t + 1500, "oid": 1, "coin": "ETH", "dir": "Open Long", "side": "B", "sz": "1", "px": "2010", "closedPnl": "0", "fee": "0.4"},
+    ]
+    funding = [{"time": t + 10, "delta": {"coin": "ETH", "usdc": "-0.2"}}, {"time": t + 20, "delta": {"coin": "ETH", "usdc": "-0.1"}}]
+    day = daily_pnl("2026-12", fills, funding, now_ms=t + DAY)["days"][0]
+    assert [o["oid"] for o in day["orders"]] == [1, 2]          # chronological
+    opened, closed = day["orders"]
+    assert opened["size"] == 2 and opened["fills"] == 2 and opened["price"] == 2005 and opened["kind"] == "open"
+    assert round(opened["fee"], 6) == 0.8 and opened["side"] == "BUY" and opened["algo"] is None
+    assert closed["kind"] == "close" and closed["net"] == 99.5 and closed["taker"] is True and closed["side"] == "SELL"
+    assert day["funding_by_coin"] == [{"coin": "ETH", "usdc": -0.30000000000000004, "payments": 2}]
+    assert day["trades"] == 2
+
+
+def test_daily_orders_are_labelled_with_the_algo_that_placed_them(tmp_path):
+    from execution_store import ExecutionStore
+    from position_api import label_daily_orders
+    st = ExecutionStore(str(tmp_path / "x.db"))
+    st.log("0xa", "testnet", "open", "Opened", strategy_id="pippo-30m-grd", coin="BTC", data={"mid": 1, "oid": 11})
+    st.log("0xa", "testnet", "close", "Closed", strategy_id="pippo-30m-grd", coin="BTC", data={"oid": 12})
+    daily = {"days": [{"orders": [{"oid": 11}, {"oid": 12}, {"oid": 13}]}]}
+    label_daily_orders(daily, "0xa", "testnet", store=st)
+    assert [o["algo"] for o in daily["days"][0]["orders"]] in (["Kairon", "Kairon", None], ["pippo-30m-grd", "pippo-30m-grd", None])
+
+
+def test_fills_without_recorded_order_ids_are_matched_by_time_and_position(tmp_path):
+    import time
+    from execution_store import ExecutionStore
+    from position_api import label_daily_orders
+    st = ExecutionStore(str(tmp_path / "x.db"))
+    now = time.time()
+    st.log("0xa", "testnet", "close", "Algo exit: closed long", strategy_id="pippo-30m-grd", coin="BTC")  # logged before oids were stored
+    pid = st.record_open("0xa", "testnet", "b48-1h-breakout-runner", "ETH", side="LONG", size=1.0, entry_px=2000.0,
+                         engine_entry=2000.0, open_key="k1")
+    ms = lambda s: int((now + s) * 1000)
+    orders = [
+        {"oid": 1, "coin": "BTC", "kind": "close", "dir": "Close Long", "time": ms(-1)},     # executor exit a second earlier
+        {"oid": 2, "coin": "ETH", "kind": "close", "dir": "Close Long", "time": ms(5)},      # exchange stop while B48 long is open
+        {"oid": 3, "coin": "ETH", "kind": "close", "dir": "Close Short", "time": ms(5)},     # wrong side -> manual
+        {"oid": 4, "coin": "BTC", "kind": "open", "dir": "Open Long", "time": ms(-1)},      # no entry logged -> manual
+        {"oid": 5, "coin": "BTC", "kind": "close", "dir": "Close Long", "time": ms(-600)},  # 10 min away -> manual
+    ]
+    label_daily_orders({"days": [{"orders": orders}]}, "0xa", "testnet", store=st)
+    got = [o["algo"] for o in orders]
+    assert got[0] in ("Kairon", "pippo-30m-grd") and got[1] in ("B48 Runner", "b48-1h-breakout-runner")
+    assert got[2:] == [None, None, None]
+    st.close_position(pid, 2100.0)

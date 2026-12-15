@@ -58,3 +58,10 @@ test('a replaced dataset jumps to the latest candle instead of restoring an old 
   assert.match(source, /const datasetReplaced = prevCount < 20 \|\| Math\.abs\(candles\.length - prevCount\) > 5;/);
   assert.match(source, /if \(shouldResetViewportRef\.current \|\| !previousRange \|\| datasetReplaced\) \{\s*anchorToLatest\(chart\);/);
 });
+
+test('chart canvas follows its container height so the RSI pane is not clipped on phones', () => {
+  assert.doesNotMatch(source, /height:\s*650,/);
+  assert.match(source, /height: initialHeight/);
+  assert.match(source, /setHeight\(rsiPaneHeight\(initialHeight\)\)/);
+  assert.match(source, /rsiPaneRef\.current\.setHeight\(rsiPaneHeight\(entryHeight\)\)/);
+});

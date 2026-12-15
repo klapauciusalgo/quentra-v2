@@ -4,6 +4,7 @@ import { shortAddress } from '../../utils/wallet';
 import { fetchLivePortfolio, setPositionTpsl, closePosition, closeEveryPosition, getTradeInfo, setLeverage, placeOrder } from '../../utils/walletApi';
 import { Card, Pill, tint } from './ui';
 import WalletConnectCard from './WalletConnectCard';
+import NetworkSwitch from './NetworkSwitch';
 import PortfolioKpis from './PortfolioKpis';
 import EquityCurveCard from './EquityCurveCard';
 import DailyPnlCalendar from './DailyPnlCalendar';
@@ -23,7 +24,7 @@ const LIVE_RANGES = [['day', '24H'], ['week', '7D'], ['month', '30D'], ['allTime
 const DEMO_RANGES = [[7, '7D'], [30, '30D'], [90, '90D'], [0, 'All']];
 
 /** Live report of the signed-in wallet, refreshed every 30 s while visible. */
-function useLivePortfolio(address) {
+function useLivePortfolio(address, network) {
   const [state, setState] = useState({ data: null, error: null, updatedAt: null, loading: false });
   const [daily, setDaily] = useState({});
   const pendingMonths = useRef(new Set());
@@ -60,7 +61,7 @@ function useLivePortfolio(address) {
     load();
     const id = setInterval(() => { if (document.visibilityState === 'visible') load(); }, REFRESH_MS);
     return () => clearInterval(id);
-  }, [address, load]);
+  }, [address, network, load]);
 
   // Apply fresh positions returned by a trading action, then refresh the rest of the
   // report once the info cache (5 s) has expired.
@@ -126,7 +127,7 @@ export default function PortfolioDashboard() {
   const [session, setSession] = useState(null);
   const connected = Boolean(session?.address);
   const agentActive = session?.agent?.status === 'active' && session.agent.on_chain !== false;
-  const live = useLivePortfolio(session?.address || null);
+  const live = useLivePortfolio(session?.address || null, session?.network);
 
   const data = live.data || demo;
   const isDemo = data.source === 'demo';
@@ -199,8 +200,9 @@ export default function PortfolioDashboard() {
               <>
                 <span className="inline-flex items-center gap-1.5">
                   <span className="w-2 h-2 rounded-full" style={{ background: 'var(--apple-green)' }} aria-hidden="true" />
-                  Hyperliquid {session.network === 'mainnet' ? '' : 'testnet '}· <span className="font-mono">{shortAddress(session.address)}</span>
+                  Hyperliquid · <span className="font-mono">{shortAddress(session.address)}</span>
                 </span>
+                <NetworkSwitch network={session.network} networks={session.networks} onSwitched={setSession} />
                 {agentActive && <Pill tone="green">Agent wallet · trade-only</Pill>}
               </>
             ) : (
@@ -214,7 +216,10 @@ export default function PortfolioDashboard() {
         {!waiting && <StatusBanner isDemo={isDemo} connected={connected} live={live} />}
       </header>
 
-      <WalletConnectCard onSession={setSession} />
+      <WalletConnectCard onSession={setSession} network={session?.network} />
+
+      {/* Everything below belongs to one network: switching remounts it so every card reloads. */}
+      <React.Fragment key={connected ? network : 'signed-out'}>
 
       {live.error && connected && (
         <p role="alert" className="text-[12px] text-apple-red">{live.error}</p>
@@ -263,6 +268,7 @@ export default function PortfolioDashboard() {
           </div>
         </>
       )}
+      </React.Fragment>
 
       <p className="text-[11px] text-apple-dim leading-relaxed">
         Orders are placed by an agent wallet you approve: it can open and close positions but cannot withdraw funds.

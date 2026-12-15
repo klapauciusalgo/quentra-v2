@@ -1,0 +1,5 @@
+# Drop-in: /etc/systemd/system/quentra-local.service.d/mainnet.conf
+# Allow Quentra to place orders on Hyperliquid mainnet for wallets that choose it.
+# Remove the file (then `systemctl daemon-reload && systemctl restart quentra-local`) to disable mainnet trading.
+[Service]
+Environment=QUENTRA_EXECUTION_MAINNET=1

@@ -237,6 +237,34 @@ def period_report(portfolio: list, period: str, btc_price_at: Optional[Callable[
             "vs_btc_pct": ret - btc_ret if ret is not None and btc_ret is not None else None}
 
 
+def _add_fill(day_orders: "OrderedDict[tuple, dict]", f: dict, t: int) -> None:
+    """Merge the partial fills of one order (same oid and direction) into a single row."""
+    key = (f.get("oid"), f.get("coin"), f.get("dir"))
+    sz, px = _f(f.get("sz")), _f(f.get("px"))
+    o = day_orders.get(key)
+    if o is None:
+        day_orders[key] = {
+            "oid": f.get("oid"), "time": t, "last_time": t, "coin": f.get("coin"), "dir": f.get("dir") or "",
+            "side": "BUY" if f.get("side") == "B" else "SELL", "size": sz, "notional": sz * px,
+            "fee": _f(f.get("fee")), "closed_pnl": _f(f.get("closedPnl")), "fills": 1,
+            "taker": bool(f.get("crossed")), "liquidation": bool(f.get("liquidation")),
+        }
+        return
+    o["size"] += sz; o["notional"] += sz * px; o["fee"] += _f(f.get("fee"))
+    o["closed_pnl"] += _f(f.get("closedPnl")); o["fills"] += 1; o["last_time"] = t
+    o["taker"] = o["taker"] or bool(f.get("crossed")); o["liquidation"] = o["liquidation"] or bool(f.get("liquidation"))
+
+
+def _finish_order(o: dict) -> dict:
+    out = dict(o)
+    out["price"] = out["notional"] / out["size"] if out["size"] else 0.0
+    out["net"] = out["closed_pnl"] - out["fee"]
+    d = out["dir"].lower()
+    out["kind"] = "liquidation" if out["liquidation"] else "close" if ("close" in d or out["closed_pnl"]) else "open"
+    out["algo"] = None
+    return out
+
+
 def daily_pnl(month: str, fills: list, funding: list, truncated: bool = False, now_ms: Optional[int] = None) -> dict:
     start, end = _month_bounds(month)
     y, m = (int(x) for x in month.split("-"))
@@ -247,8 +275,9 @@ def daily_pnl(month: str, fills: list, funding: list, truncated: bool = False, n
         days[key] = {"date": key, "realized": 0.0, "fees": 0.0, "funding": 0.0, "pnl": 0.0, "trades": 0,
                      "future": bool(now_ms is not None and day_start > now_ms)}
     orders: dict[str, set] = {}
+    detail: dict[str, "OrderedDict[tuple, dict]"] = {}
     closes: dict = {}
-    for f in fills or []:
+    for f in sorted(fills or [], key=lambda f: int(f.get("time", 0))):
         t = int(f.get("time", 0))
         if not start <= t < end:
             continue
@@ -257,15 +286,26 @@ def daily_pnl(month: str, fills: list, funding: list, truncated: bool = False, n
         day["realized"] += _f(f.get("closedPnl"))
         day["fees"] += _f(f.get("fee"))
         orders.setdefault(key, set()).add(f.get("oid"))
+        _add_fill(detail.setdefault(key, OrderedDict()), f, t)
         if "close" in str(f.get("dir", "")).lower() or _f(f.get("closedPnl")):
             closes[f.get("oid")] = closes.get(f.get("oid"), 0.0) + _f(f.get("closedPnl")) - _f(f.get("fee"))
+    funding_by_coin: dict[str, dict] = {}
     for f in funding or []:
         t = int(f.get("time", 0))
         if not start <= t < end:
             continue
-        days[_wib(t).strftime("%Y-%m-%d")]["funding"] += _f((f.get("delta") or {}).get("usdc"))
+        key = _wib(t).strftime("%Y-%m-%d")
+        delta = f.get("delta") or {}
+        usdc = _f(delta.get("usdc"))
+        days[key]["funding"] += usdc
+        coin = delta.get("coin") or "?"
+        row = funding_by_coin.setdefault(key, {}).setdefault(coin, {"coin": coin, "usdc": 0.0, "payments": 0})
+        row["usdc"] += usdc
+        row["payments"] += 1
     for key, day in days.items():
         day["trades"] = len(orders.get(key, ()))
+        day["orders"] = [_finish_order(o) for o in detail.get(key, {}).values()]
+        day["funding_by_coin"] = sorted(funding_by_coin.get(key, {}).values(), key=lambda r: r["usdc"])
         day["pnl"] = day["realized"] - day["fees"] + day["funding"]
     active = [d for d in days.values() if d["trades"] or d["funding"]]
     return {

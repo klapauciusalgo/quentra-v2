@@ -20,9 +20,30 @@ def engine():
     return eng
 
 
-def test_btc_only_with_documented_parameters():
-    btc, eth = create_strategy_catalog("BTCUSDT"), create_strategy_catalog("ETHUSDT")
-    assert SID in btc and SID not in eth
+def test_eth_variant_has_no_strong_mode_and_a_45pct_vol_target():
+    m = create_strategy_catalog("ETHUSDT")[SID]
+    assert (m.direction, m.timeframe, m.symbol) == ("LONG", "1h", "ETHUSDT")
+    c = m.config
+    assert (c["entry"], c["entry_hours"], c["floor_hours"]) == ("donchian", 48, 168)
+    assert (c["sl_pct"], c["be_pct"], c["tp_pct"], c["mom30_min"], c["vol_target"]) == (0.05, 0.025, 0.0, -0.10, 0.45)
+    assert c["regime"] == "4h_sma111_and_1h_ema50"
+    assert "strong_bull" not in c
+
+
+def test_eth_trade_never_opens_in_strong_bull_mode():
+    eng = LiveSignalEngine()
+    eng._cursor_persistence_disabled = True
+    eng._persist_opened_trade = lambda *a, **k: None
+    m = eng.get_model(SID, "ETHUSDT")
+    eng.get_macro_state("ETHUSDT").update(close_1d=100.0, sma200_1d=50.0, mom90_1d=0.9)  # would be strong on BTC
+    assert eng._is_strong_bull(m) is False
+    eng._open_position(m, 100.0, "2026-01-01 00:00:00")
+    assert m.trade_mode == "normal" and m.current_sl == 95.0
+    assert "exit_rule" not in m.active_ticket
+
+
+def test_btc_parameters_are_unchanged():
+    btc = create_strategy_catalog("BTCUSDT")
     m = btc[SID]
     assert (m.direction, m.timeframe) == ("LONG", "1h")
     c = m.config
@@ -105,3 +126,9 @@ def test_strong_mode_holds_until_daily_close_below_sma50(engine):
     engine.get_macro_state("BTCUSDT")["close_1d"] = 105.0
     _close(engine, 99.0, t + 7200)
     assert m.position_status == "FLAT" and m.recent_trades[-1]["reason"] == "Daily_SMA50_Exit"
+
+
+def test_short_v2_algos_are_btc_only():
+    btc, eth = create_strategy_catalog("BTCUSDT"), create_strategy_catalog("ETHUSDT")
+    for sid in ("pippo-30m-short-v2-a", "pippo-30m-short-v2-b", "pippo-30m-short-v2-c"):
+        assert sid in btc and sid not in eth
