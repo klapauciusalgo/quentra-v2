@@ -69,13 +69,23 @@ sudo systemctl enable --now quentra-local
 
 ### 3. Cek hasilnya
 
-Start pertama butuh sekitar 30 detik, karena candle yang terlewat diunduh dulu dari Binance.
+Start pertama mengunduh candle yang terlewat dari Binance, lalu memproses sinyal semua algo sejak snapshot di repo dibuat. Perkiraannya 30 detik ditambah sekitar 1 menit untuk setiap bulan sejak snapshot (tanggalnya ada di `backend/data/engine_snapshot.json`). Start berikutnya cepat.
 
 ```bash
 curl -s http://127.0.0.1:8090/api/status
 ```
 
 Instalasi berhasil jika muncul `"status":"ONLINE"` dan `"binance_ws_connected":true`. Jika tidak, lihat log: `journalctl -u quentra-local -n 50`.
+
+### Data yang langsung tersedia
+
+| Data | Isi |
+|---|---|
+| Candle BTC dan ETH | 30m, 1h, 4h, 1D, dan 1W sejak 2020 atau lebih awal, dilengkapi otomatis sampai sekarang |
+| Riwayat trade algo | Semua trade sejak 2020, termasuk posisi algo yang masih terbuka |
+| Altseason | Sampai tanggal snapshot. Pasang [refresh harian](#refresh-harian-altseason-opsional) agar terus terbarui |
+
+Akun, paket Pro, setting Automation, dan key tidak pernah ada di repo. Setiap instalasi mulai kosong.
 
 ---
 
@@ -205,6 +215,15 @@ cd ~/quentra
 git pull
 .venv/bin/pip install -r backend/requirements.txt
 sudo systemctl restart quentra-local
+```
+
+Update tidak mengubah riwayat trade di server yang sudah berjalan. Instalasi sebelum 26 Des 2026 menyimpan riwayat versi lama; untuk menggantinya dengan snapshot di repo, matikan dulu Automation dan tutup posisinya, lalu:
+
+```bash
+cd ~/quentra/backend/runtime
+sudo systemctl stop quentra-local
+mv catalogs catalogs.old-$(date +%F)
+sudo systemctl start quentra-local
 ```
 
 **Backup.** Semua data milik server ada di `backend/runtime/` dan tidak ikut ke git. Yang wajib disimpan adalah `wallet.db` (akun, paket, setting automation) dan `secrets/` (key enkripsi). Keduanya harus disimpan bersama: tanpa key, agent wallet di database tidak bisa dibuka.
@@ -337,6 +356,16 @@ Test dan build:
 
 Commit juga isi `frontend/dist/` setelah build, karena server menyajikan folder itu langsung.
 
+### Memperbarui snapshot data
+
+Instalasi baru melanjutkan dari snapshot di `backend/data/`. Perbarui sesekali dari server yang berjalan terus, supaya start pertama tetap cepat:
+
+```bash
+cd backend && ../.venv/bin/python export_snapshot.py
+```
+
+Lalu commit `backend/data/`. Skrip ini hanya menyalin candle dan riwayat algo, tidak ada data wallet. Jangan mengubah `strategies*.json` secara manual: checksum-nya tidak akan cocok lagi, dan posisi terbuka di dalamnya diabaikan.
+
 ### Struktur
 
 ```
@@ -349,6 +378,7 @@ backend/
 ├── security.py              # Rate limit, batas ukuran request, akses admin, CSP
 ├── executor.py              # Automation: sinyal menjadi order Hyperliquid
 ├── order_api.py, position_api.py   # Trading manual
+├── export_snapshot.py       # Perbarui data bawaan repo dari server
 ├── manage_plans.py          # Atur paket Pro
 ├── altseason/               # Pipeline data Altseason
 ├── data/                    # Candle, katalog algo, dan snapshot bawaan

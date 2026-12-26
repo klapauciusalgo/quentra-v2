@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import json
 import os
 import shutil
@@ -42,6 +43,30 @@ def effective_catalog_path(symbol: str, repo_root: str | os.PathLike[str] | None
     return runtime if runtime.exists() else source_catalog_path(symbol, repo_root)
 
 
+def snapshot_meta_path(repo_root: str | os.PathLike[str] | None = None) -> Path:
+    return _repo_root(repo_root) / "backend" / "data" / "engine_snapshot.json"
+
+
+def file_sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def snapshot_cursor(symbol: str, repo_root: str | os.PathLike[str] | None = None) -> dict[str, int] | None:
+    """Candle close times (ms) up to which the shipped catalog is complete.
+
+    Written by export_snapshot.py. None when there is no snapshot, or when the
+    catalog was changed after it was taken: its open positions and end point can
+    then not be trusted.
+    """
+    try:
+        entry = json.loads(snapshot_meta_path(repo_root).read_text())["symbols"][str(symbol).upper()]
+        if entry["catalog_sha256"] != file_sha256(source_catalog_path(symbol, repo_root)):
+            return None
+        return {str(tf): int(ms) for tf, ms in entry["cursor"].items()} or None
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
 def _is_open_trade(trade: dict) -> bool:
     status = str(trade.get("status", "")).upper()
     return status in {"OPEN", "RUNNING"} or trade.get("exit_time") == "RUNNING"
@@ -60,12 +85,13 @@ def _runtime_lock_path(path: Path) -> Path:
     return path.with_name(f".{path.name}.lock")
 
 
-def _write_json_unlocked(path: Path, payload: object) -> None:
+def _write_json_unlocked(path: Path, payload: object, indent: int | None = None) -> None:
     fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
     temp_path = Path(temp_name)
     try:
         with os.fdopen(fd, "w") as temp_file:
-            json.dump(payload, temp_file, indent=2)
+            # Without indent json uses its C encoder, about 10x faster on these files.
+            temp_file.write(json.dumps(payload, indent=indent))
             temp_file.flush()
             os.fsync(temp_file.fileno())
         os.replace(temp_path, path)
@@ -100,12 +126,31 @@ def locked_json_catalog(path: str | os.PathLike[str]) -> Iterator[list[dict[str,
             fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
 
 
+def locked_json_catalog_read(path: str | os.PathLike[str]) -> list[dict[str, Any]]:
+    """Read a runtime catalog without racing a writer."""
+    catalog_path = Path(path)
+    with _runtime_lock_path(catalog_path).open("a+") as lock_file:
+        fcntl.flock(lock_file.fileno(), fcntl.LOCK_SH)
+        try:
+            return json.loads(catalog_path.read_text())
+        finally:
+            fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
 def bootstrap_runtime_catalog(symbol: str, repo_root: str | os.PathLike[str] | None = None) -> Path:
-    """Create a clean runtime overlay without reviving static open positions."""
+    """Create the runtime overlay from the shipped catalog.
+
+    Open positions are kept only for a verified snapshot: the engine then replays
+    every later candle, so each position is still open or gets its real exit.
+    Without one nobody knows what happened since, so they are dropped.
+    """
     runtime = runtime_catalog_path(symbol, repo_root)
     if runtime.exists():
         return runtime
+    verified = snapshot_cursor(symbol, repo_root) is not None
     runtime = ensure_runtime_catalog(symbol, repo_root)
+    if verified:
+        return runtime
     with runtime.open("r") as handle:
         catalog = json.load(handle)
 

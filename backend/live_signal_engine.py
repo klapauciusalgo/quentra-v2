@@ -9,6 +9,7 @@ Executes quantitative algorithmic strategy rules on-the-fly for BTCUSDT and ETHU
 - Automatically dispatches signals to WebSocket clients
 """
 
+import functools
 import os
 import json
 import time
@@ -20,6 +21,8 @@ import pandas as pd
 
 from catalog_storage import (
     bootstrap_runtime_catalog,
+    runtime_catalog_path,
+    snapshot_cursor,
     locked_json_catalog,
 )
 from strategy_branding import get_strategy_branding
@@ -29,10 +32,11 @@ logger.setLevel(logging.INFO)
 
 SUPPORTED_TIMEFRAMES = ("30m", "1h", "4h", "1d", "1w")
 CANDLE_SECONDS = {"30m": 1800, "1h": 3600, "4h": 14400, "1d": 86400, "1w": 604800}
-# When several timeframes close at the same instant, higher timeframes are
-# applied first so lower-timeframe rules see the freshly closed regime bar.
 ETH_EXCLUDED_STRATEGIES = ("pippo-30m-short-v2-a", "pippo-30m-short-v2-b", "pippo-30m-short-v2-c")
-CATCH_UP_TF_ORDER = {"1w": 0, "1d": 1, "4h": 2, "1h": 3, "30m": 4}
+# Order for timeframes that close at the same instant. It mirrors the order Binance
+# delivers them live (30m first), so a catch-up produces the trades a running
+# server would have made. Checked against the live ledger for 10-26 Dec 2026.
+CATCH_UP_TF_ORDER = {"30m": 0, "1h": 1, "4h": 2, "1d": 3, "1w": 4}
 MAX_LIVE_GAP_BARS = 1000
 
 
@@ -159,7 +163,13 @@ def _marker_timestamp_seconds(value: Any) -> Optional[int]:
         return int(numeric / 1000) if numeric > 1e12 else int(numeric)
     if value is None:
         return None
-    parsed = pd.to_datetime(str(value).replace(" UTC", ""), utc=True, errors="coerce")
+    return _parse_utc_seconds(str(value))
+
+
+@functools.lru_cache(maxsize=65536)
+def _parse_utc_seconds(text: str) -> Optional[int]:
+    """Cached: ledger maintenance parses the same few thousand trade times on every write."""
+    parsed = pd.to_datetime(text.replace(" UTC", ""), utc=True, errors="coerce")
     if pd.isna(parsed):
         return None
     return int(parsed.timestamp())
@@ -1264,15 +1274,39 @@ class LiveSignalEngine:
         for tf, close_ms in updates.items():
             current[tf] = max(int(current.get(tf, 0) or 0), int(close_ms))
         data[sym] = current
-        path = self._cursor_path()
         try:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            tmp_path = f"{path}.tmp"
-            with open(tmp_path, "w") as f:
-                json.dump(data, f, indent=2, sort_keys=True)
-            os.replace(tmp_path, path)
+            self._write_cursor_file(data)
         except OSError as exc:
             logger.warning(f"Could not persist engine cursor for {sym}: {exc}")
+
+    def _write_cursor_file(self, data: dict) -> None:
+        path = self._cursor_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp_path = f"{path}.tmp"
+        with open(tmp_path, "w") as f:
+            json.dump(data, f, indent=2, sort_keys=True)
+        os.replace(tmp_path, path)
+
+    def _seed_cursor_from_snapshot(self, symbol: str) -> None:
+        """First run on a new install: continue from the shipped snapshot.
+
+        The catalog about to be created is complete up to the snapshot's cursor, so
+        the cursor must match it exactly, even if a leftover file is further ahead.
+        Written before the catalog: an interrupted first start simply runs again.
+        """
+        if getattr(self, "_cursor_persistence_disabled", False):
+            return
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if runtime_catalog_path(symbol, root).exists():
+            return
+        shipped = snapshot_cursor(symbol, root)
+        if not shipped:
+            return
+        data = self._read_cursor_file()
+        data[symbol] = {}
+        self._write_cursor_file(data)
+        self._store_processed_cursor(symbol, shipped)
+        logger.info("[SNAPSHOT] %s: starting from the shipped signal history", symbol)
 
     def _replay_closed_candles(self, events: list, symbol: str) -> None:
         """Feed already-closed candles through the live closed-candle rules."""
@@ -1301,6 +1335,7 @@ class LiveSignalEngine:
             tf: _candle_close_ms(int(_frame_open_ms(df).iloc[-1]), tf)
             for tf, df in frames.items()
         }
+        self._seed_cursor_from_snapshot(sym)
         cursor = self.get_processed_cursor(sym)
         pending = {
             tf for tf in frames
@@ -3063,7 +3098,7 @@ class LiveSignalEngine:
         # Fast in-memory catalog reload in main.py without network latency
         try:
             import main as backend_main
-            if hasattr(backend_main, "reload_local_catalog"):
+            if not getattr(self, "_catching_up", False) and hasattr(backend_main, "reload_local_catalog"):
                 backend_main.reload_local_catalog(sym)
                 logger.info("🔄 [AUTO-SYNC] Fast reloaded in-memory catalog for backend API")
         except Exception:
@@ -3285,7 +3320,7 @@ class LiveSignalEngine:
 
             try:
                 import main as backend_main
-                if hasattr(backend_main, "reload_local_catalog"):
+                if not getattr(self, "_catching_up", False) and hasattr(backend_main, "reload_local_catalog"):
                     backend_main.reload_local_catalog(sym)
             except Exception:
                 pass
@@ -3442,7 +3477,7 @@ class LiveSignalEngine:
                                 or str(marker.get("text", "")).strip().upper().startswith("ACTIVE")
                             )
                             is_breakeven = marker.get("isBreakeven") is True
-                            if same_trade or is_live_marker or (is_breakeven and marker_no is None):
+                            if same_trade or is_live_marker or is_breakeven:  # one position: older BE locks are over
                                 continue
                             markers.append(marker)
                         for am in canonical_markers:
@@ -3462,7 +3497,7 @@ class LiveSignalEngine:
 
         try:
             import main as backend_main
-            if hasattr(backend_main, "reload_local_catalog"):
+            if not getattr(self, "_catching_up", False) and hasattr(backend_main, "reload_local_catalog"):
                 backend_main.reload_local_catalog(sym)
                 logger.info("🔄 [AUTO-SYNC] Fast reloaded in-memory catalog for OPEN trade")
         except Exception:
