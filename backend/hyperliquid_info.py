@@ -79,6 +79,11 @@ class HyperliquidInfoClient:
     async def all_mids(self) -> dict:
         return await self._post({"type": "allMids"}, ttl=3)
 
+    async def candles(self, coin: str, interval: str, start_ms: int, end_ms: int) -> list:
+        # Whole minutes, so that repeated requests share one cache entry.
+        req = {"coin": coin, "interval": interval, "startTime": start_ms // 60_000 * 60_000, "endTime": end_ms // 60_000 * 60_000}
+        return await self._post({"type": "candleSnapshot", "req": req}, ttl=60)
+
     async def fills_between(self, user: str, start_ms: int, end_ms: int) -> tuple[list, bool]:
         """All fills in [start, end), oldest first. Returns (fills, truncated)."""
         out, cursor = [], start_ms

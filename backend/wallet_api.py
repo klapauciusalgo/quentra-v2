@@ -18,6 +18,10 @@ Wallets that never chose use the server default (``QUENTRA_HL_NETWORK``, testnet
 Cookie-session endpoints reject cross-origin browser requests: the Origin check
 plus SameSite=Strict keeps another site from acting with a user's session.
 
+Phones usually have no wallet in the browser, so a signed-in browser can link one
+with a single-use code (POST /link/start, /link/redeem). A linked session is
+view-only: see require_session.
+
 The same session signs the user in to the whole terminal: the cookie is scoped
 to /api so every API call carries it (main.request_verified_user reads it).
 Sign-in endpoints are rate limited per client IP.
@@ -39,21 +43,25 @@ import hl_signing
 import security
 from hl_signing import SigningUnavailable
 from hyperliquid_info import normalize_address
-from wallet_store import SESSION_TTL_S, WalletStore
+from wallet_store import LINK_CODE_TTL_S, LINKED_TTL_S, SESSION_TTL_S, WalletStore
 
 COOKIE = "quentra_wallet"
 COOKIE_PATH = "/api"
 LEGACY_COOKIE_PATH = "/api/wallet"  # sessions issued before the terminal-wide login
 # (requests, seconds) per client IP
 RATE_LIMITS = {"challenge": (20, 60), "verify": (10, 60), "agent": (10, 60), "portfolio": (60, 60),
-               "trade": (60, 60)}
+               "trade": (60, 60), "link": (10, 60), "push": (30, 60), "widget": (60, 60)}
 PENDING_TTL_S = 15 * 60
+# What a linked phone may change: its own notifications, and signing out.
+_LINKED_WRITES = ("/api/wallet/push", "/api/wallet/logout-all")
 _HEX_SIG = re.compile(r"^0x[0-9a-fA-F]{130}$")
 
 router = APIRouter(prefix="/api/wallet", tags=["wallet"])
 
 _store: Optional[WalletStore] = None
 _transport: Optional[httpx.AsyncBaseTransport] = None  # tests inject a MockTransport
+# Called as fn(address, token_hash) when a session ends; one of the two is None.
+logout_hooks: list = []
 
 
 def store() -> WalletStore:
@@ -157,12 +165,29 @@ def session_address(request: Request) -> Optional[str]:
     return _session_address(request)
 
 
+def session_scope(request: Request) -> Optional[str]:
+    """'full' (signed with the wallet), 'linked' (view-only phone) or None."""
+    session = store().session(session_token(request))
+    return session["scope"] if session else None
+
+
 def require_session(request: Request) -> str:
+    """Signed-in wallet, or 401. A linked phone can read everything but is refused
+    every change except its notifications: deny by default, for all routers."""
     require_same_origin(request)
-    address = _session_address(request)
-    if not address:
+    session = store().session(session_token(request))
+    if not session:
         raise HTTPException(status_code=401, detail="Connect and sign in with your wallet first")
-    return address
+    path = request.url.path
+    if (session["scope"] != "full" and request.method not in ("GET", "HEAD")
+            and not any(path == p or path.startswith(p + "/") for p in _LINKED_WRITES)):
+        raise HTTPException(status_code=403, detail="This device is linked for viewing only. Trade from the browser where your wallet is.")
+    return session["address"]
+
+
+def _ended(address: Optional[str] = None, token_hash: Optional[str] = None) -> None:
+    for hook in logout_hooks:
+        hook(address, token_hash)
 
 
 def _require_signing() -> None:
@@ -220,6 +245,10 @@ class PrepareIn(BaseModel):
 
 class ApproveIn(BaseModel):
     signature: str
+
+
+class LinkIn(BaseModel):
+    code: str = Field(min_length=1, max_length=32)
 
 
 class NetworkIn(BaseModel):
@@ -292,16 +321,52 @@ async def wallet_verify(body: VerifyIn, request: Request, response: Response):
     return {"address": address}
 
 
+@router.post("/link/start")
+async def link_start(request: Request):
+    """A code that signs one phone in to this wallet, view-only. Needs the wallet's own session."""
+    address = require_session(request)
+    rate_limit(request, "link")
+    return {"code": store().create_link_code(address), "expires_in": LINK_CODE_TTL_S}
+
+
+@router.get("/link/status")
+async def link_status(request: Request):
+    """Whether the code shown on this screen is still unused."""
+    return {"pending": store().link_pending(require_session(request))}
+
+
+def take_code(raw: str) -> str:
+    """Consume a link code; returns its wallet or raises 401."""
+    code = re.sub(r"[^0-9A-Z]", "", raw.upper())
+    address = store().take_link_code(code) if len(code) == 8 else None
+    if not address:
+        raise HTTPException(status_code=401, detail="This code is wrong, already used or expired. Create a new one on your computer.")
+    return address
+
+
+@router.post("/link/redeem")
+async def link_redeem(body: LinkIn, request: Request, response: Response):
+    require_same_origin(request)
+    rate_limit(request, "link")
+    address = take_code(body.code)
+    store().delete_session(session_token(request))
+    token = store().create_session(address, ttl_s=LINKED_TTL_S, scope="linked")
+    response.set_cookie(COOKIE, token, max_age=LINKED_TTL_S, httponly=True, samesite="strict",
+                        secure=_is_https(request), path=COOKIE_PATH)
+    return {"address": address, "scope": "linked"}
+
+
 @router.get("/me")
 async def wallet_me(request: Request, response: Response, verify: bool = False):
-    address = _session_address(request)
+    session = store().session(session_token(request))
+    address = session["address"] if session else None
     net = network_for(address)
     if not address:
         return {"address": None, "network": net, "agent": None, "plan": None, "networks": _networks_view()}
     # Sessions issued before the terminal-wide login had their cookie scoped to
     # /api/wallet only; re-issue the same token for /api so it covers the app.
-    response.set_cookie(COOKIE, session_token(request), max_age=SESSION_TTL_S, httponly=True, samesite="strict",
-                        secure=_is_https(request), path=COOKIE_PATH)
+    response.set_cookie(COOKIE, session_token(request), max_age=max(1, int(session["expires_at"] - time.time())), httponly=True,
+                        samesite="strict", secure=_is_https(request), path=COOKIE_PATH)
     agent = store().active_agent(address, net) or store().pending_agent(address, net)
     view = _agent_view(agent)
     plan = store().plan(address)
@@ -311,7 +376,7 @@ async def wallet_me(request: Request, response: Response, verify: bool = False):
         match = next((r for r in rows or [] if str(r.get("address", "")).lower() == view["agent_address"].lower()), None)
         view["on_chain"] = match is not None
         view["valid_until"] = match.get("validUntil") if match else None
-    return {"address": address, "network": net, "agent": view, "plan": plan, "networks": _networks_view(address)}
+    return {"address": address, "scope": session["scope"], "network": net, "agent": view, "plan": plan, "networks": _networks_view(address)}
 
 
 @router.put("/network")
@@ -328,7 +393,10 @@ async def wallet_network(body: NetworkIn, request: Request, response: Response):
 @router.post("/logout")
 async def wallet_logout(request: Request, response: Response):
     require_same_origin(request)
+    session = store().session(session_token(request))
     store().delete_session(session_token(request))
+    if session:
+        _ended(token_hash=session["token_hash"])
     response.delete_cookie(COOKIE, path=COOKIE_PATH)
     response.delete_cookie(COOKIE, path=LEGACY_COOKIE_PATH)
     return {"ok": True}
@@ -339,6 +407,7 @@ async def wallet_logout_all(request: Request, response: Response):
     """Sign this wallet out on every device."""
     address = require_session(request)
     ended = store().delete_sessions_for(address)
+    _ended(address=address)
     response.delete_cookie(COOKIE, path=COOKIE_PATH)
     response.delete_cookie(COOKIE, path=LEGACY_COOKIE_PATH)
     return {"ok": True, "sessions_ended": ended}

@@ -4,6 +4,12 @@
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%230071E3'/><rect x='6' y='6' width='8' height='20' rx='2' fill='%2328A745'/><rect x='18' y='10' width='8' height='16' rx='2' fill='%23FFFFFF'/></svg>" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#F5F5F7" />
+    <meta name="description" content="Live crypto algo signals, automated trading and portfolio." />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
+    <meta name="apple-mobile-web-app-title" content="Quentra" />
+    <meta name="mobile-web-app-capable" content="yes" />
     <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
     <meta http-equiv="Pragma" content="no-cache" />
     <meta http-equiv="Expires" content="0" />
@@ -14,6 +20,7 @@
         var theme = localStorage.getItem('quentra_theme') || 'light';
         if (theme === 'dark') {
           document.documentElement.classList.add('dark');
+          document.querySelector('meta[name="theme-color"]').content = '#07080A';
         } else {
           document.documentElement.classList.remove('dark');
         }

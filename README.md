@@ -185,6 +185,36 @@ sudo systemctl daemon-reload && sudo systemctl restart quentra-local
 
 Order dikirim lewat *agent wallet* yang disetujui pengguna. Agent hanya bisa trading, tidak bisa menarik dana, dan key-nya disimpan terenkripsi di server.
 
+### Aplikasi HP dan notifikasi
+
+Quentra bisa dipasang sebagai aplikasi (PWA) dan mengirim push notification, juga saat aplikasinya ditutup. Tidak perlu akun atau layanan tambahan: key push dibuat otomatis di `runtime/secrets/vapid.key`. Syaratnya alamat **HTTPS** (Opsi B atau C) dan server yang boleh mengakses internet keluar.
+
+1. Di komputer yang sudah login: klik lonceng, ikon gerigi, lalu **Link a phone**.
+2. **Android:** scan QR, tap **Link this phone**, lalu nyalakan notifikasi dari ikon gerigi yang sama. Pasang aplikasinya lewat **Install Quentra app** (opsional).
+3. **iPhone/iPad (iOS 16.4+):** scan QR, tap Share lalu **Add to Home Screen**. Buka Quentra dari Home Screen, masukkan kodenya, lalu nyalakan notifikasi. Apple hanya mengizinkan notifikasi untuk aplikasi di Home Screen.
+
+HP yang ditautkan **hanya bisa melihat** dan mengatur notifikasi. Trading, automation, dan ganti network ditolak server. Kode berlaku 10 menit dan sekali pakai; sesinya 90 hari. **Sign out on all devices** memutus semua HP.
+
+| Notifikasi | Contoh |
+|---|---|
+| Sinyal algo | `BUY ETH · Aurelis` |
+| Order automation di testnet (simulasi) | `TESTNET · Opened long ETH` |
+| Order automation di mainnet (uang sungguhan) | `LIVE · Closed long ETH +5.53%` |
+| Order dilewati atau gagal | `LIVE · ETH has no stop-loss` |
+| Altseason | `Altseason: WATCH` |
+
+Langganan notifikasi terikat pada alamat web. Jika domain atau URL tunnel berubah, pasang dan tautkan ulang HP di alamat baru. Automation tidak bergantung pada notifikasi.
+
+### Widget iPhone
+
+Widget untuk Home Screen (sedang dan besar) dan Lock Screen: equity, hasil 14 hari, status Altseason, dan status empat algo (BTC: B48 Runner dan Aurelis V2; ETH: Aurelis dan B48 Runner). Daftar algonya diatur di `WATCHLIST` pada `backend/widget_api.py`. Berjalan di [Scriptable](https://apps.apple.com/app/scriptable/id1405459188), aplikasi gratis (iOS 17+).
+
+1. Di iPhone, buka `https://DOMAIN-ANDA/widget` dan ikuti langkahnya: pasang Scriptable, salin script, tempel sebagai script baru bernama `Quentra`.
+2. Di komputer yang sudah login: klik lonceng, ikon gerigi, lalu **iPhone widget** untuk mendapat kode.
+3. Jalankan script di Scriptable, masukkan kodenya, lalu tambahkan widget Scriptable dan pilih script `Quentra`.
+
+Widget memakai token sendiri yang hanya bisa membaca ringkasan ini. Hapus kapan saja dari menu yang sama. iOS yang menentukan kapan widget diperbarui; jam di widget menunjukkan umur datanya. Jika alamat server berubah atau ada versi baru, salin ulang script dari halaman `/widget`; kode baru tidak diperlukan.
+
 ---
 
 ## Konfigurasi
@@ -197,6 +227,8 @@ Semua opsional. Tambahkan sebagai baris `Environment=NAMA=nilai` lewat `sudo sys
 | `QUENTRA_EXECUTION_MAINNET` | kosong | `1` mengizinkan order di mainnet |
 | `QUENTRA_HL_NETWORK` | `testnet` | Network awal untuk wallet yang belum memilih (`testnet` / `mainnet`) |
 | `QUENTRA_AGENT_MASTER_KEY` | dibuat otomatis | Key Fernet untuk mengenkripsi agent wallet, pengganti file di `runtime/secrets/` |
+| `QUENTRA_VAPID_PRIVATE_KEY` | dibuat otomatis | Key push notification, pengganti file di `runtime/secrets/`. Jika berubah, semua perangkat harus menyalakan notifikasi lagi |
+| `QUENTRA_PUSH_CONTACT` | alamat situs | Kontak untuk layanan push (`mailto:` atau `https://`) |
 | `QUENTRA_LOCAL_ADMIN` | `0` | `1` mematikan login dan menganggap semua pengunjung admin. **Jangan dipakai di server publik** |
 | `QUENTRA_ALLOWED_HOSTS` | kosong (semua) | Domain yang boleh dipakai login dan trading, dipisah koma. **Disarankan** jika memakai domain sendiri, misalnya `quentra.example.com` |
 | `QUENTRA_ADMIN_WALLETS` | kosong (tidak ada) | Alamat wallet operator, dipisah koma. Hanya wallet ini yang boleh menutup sinyal algo lewat API. Paket Pro tidak memberi akses ini |
@@ -259,6 +291,8 @@ Hapus juga baris Altseason lewat `crontab -e` dan folder `~/quentra`.
 | Service mati berulang, log berisi `Killed` atau `oom` | RAM kurang. Tambah swap: `sudo fallocate -l 2G /swapfile && sudo chmod 600 /swapfile && sudo mkswap /swapfile && sudo swapon /swapfile` |
 | `address already in use` | Port 8090 terpakai. Cek dengan `sudo ss -ltnp \| grep 8090` |
 | Login wallet gagal dengan `Cross-origin request rejected` | Reverse proxy tidak meneruskan header `Host` asli. Caddy melakukannya otomatis; di Nginx tambahkan `proxy_set_header Host $host;` |
+| Notifikasi HP tidak muncul | Ikon gerigi di lonceng, lalu **Send a test**. Jika tes gagal, matikan dan nyalakan lagi. Di Android, cek juga izin notifikasi Chrome dan mode hemat baterai |
+| Widget iPhone menampilkan jam oranye `From ...` | Server tidak terjangkau saat pembaruan terakhir. Cek alamat di baris `SERVER` pada script |
 | "Data as of" di Altseason tertinggal | Cek `backend/runtime/altseason_refresh.log` dan jam di `crontab -l` |
 
 ---
@@ -333,6 +367,11 @@ Hapus juga baris Altseason lewat `crontab -e` dan folder `~/quentra`.
 10. **Dashboard Altseason**:
     - Peringatan dini rotasi BTC ke altcoin dengan status OFF / WATCH / CONFIRM / HOLD, kondisi hari ini, dan riwayat sinyal sejak 2017.
 
+11. **Aplikasi HP dan notifikasi**:
+    - Bisa dipasang di Android, iPhone, dan desktop, dengan push notification untuk sinyal algo, order testnet dan live, serta perubahan Altseason.
+    - Tiap wallet memilih jenis notifikasi dan algo yang dipantau.
+    - Widget iPhone untuk Home Screen dan Lock Screen lewat Scriptable.
+
 ---
 
 ## Pengembangan
@@ -404,7 +443,7 @@ research/                    # Skrip dan hasil riset
 | `GET /api/signals/live` | Sinyal aktif |
 | `GET /api/signals/radar` | Jarak tiap algo ke entry dan exit |
 | `GET /api/altseason` | Data dashboard Altseason |
-| `/api/wallet/*` | Login, portfolio, order, posisi, dan automation (perlu sesi wallet) |
+| `/api/wallet/*` | Login, portfolio, order, posisi, automation, dan notifikasi (perlu sesi wallet) |
 | `WS /ws` | Harga, candle, dan sinyal real-time |
 
 Daftar lengkap ada di `/docs` jika server dijalankan dengan `QUENTRA_API_DOCS=1`. Tiap IP dibatasi 600 permintaan baca dan 120 permintaan tulis per menit.

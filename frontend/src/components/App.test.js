@@ -13,7 +13,7 @@ const catalogUtilsSource = fs.readFileSync(path.join(here, '..', 'utils', 'catal
 
 test('terminal defaults to Novera on the chart when no strategy is in the URL', () => {
   assert.match(source, /return 'pippo-30m-new-gen';/);
-  assert.match(source, /const \[timeframe, setTimeframe\] = useState\('30m'\);/);
+  assert.match(source, /useState\(\(\) => findAlgo\(START_LINK\.strategy\)\?\.timeframe\?\.toLowerCase\(\) \|\| '30m'\);/);
 });
 
 test('live refresh callbacks bind requests to the current auth boundary', () => {

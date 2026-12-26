@@ -73,3 +73,21 @@ export const cancelAllOrders = (coin = null) => call('/orders/cancel-all', { met
 
 /** Switch the signed-in wallet between Hyperliquid testnet and mainnet. Returns the new /me payload. */
 export const setWalletNetwork = (network) => call('/network', { method: 'PUT', body: { network } });
+
+// Notifications (this wallet's devices, what to notify, order results in the bell)
+export const fetchPush = () => call('/push');
+export const savePushDevice = (body) => call('/push/subscribe', { method: 'POST', body });
+export const removePushEndpoint = (endpoint) => call('/push/unsubscribe', { method: 'POST', body: { endpoint } });
+export const removePushDevice = (id) => call(`/push/devices/${id}`, { method: 'DELETE' });
+export const savePushPrefs = (body) => call('/push/prefs', { method: 'PUT', body });
+export const sendPushTest = (endpoint) => call('/push/test', { method: 'POST', body: { endpoint } });
+export const fetchOrderActivity = () => call('/push/activity');
+
+// Phone linking: a signed-in browser shows a single-use code, the phone redeems it (view-only).
+export const startLink = () => call('/link/start', { method: 'POST' });
+export const linkStatus = () => call('/link/status');
+export const redeemLink = (code) => call('/link/redeem', { method: 'POST', body: { code } });
+
+// iPhone widgets linked to this wallet (they hold their own read-only token).
+export const fetchWidgets = () => call('/widget/links');
+export const removeWidget = (id) => call(`/widget/links/${encodeURIComponent(id)}`, { method: 'DELETE' });

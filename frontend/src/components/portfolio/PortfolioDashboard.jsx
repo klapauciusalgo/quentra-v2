@@ -126,7 +126,8 @@ export default function PortfolioDashboard() {
   const demo = useMemo(() => demoPortfolio(), []);
   const [session, setSession] = useState(null);
   const connected = Boolean(session?.address);
-  const agentActive = session?.agent?.status === 'active' && session.agent.on_chain !== false;
+  const viewOnly = session?.scope === 'linked'; // a phone linked with a code: the server refuses every change
+  const agentActive = !viewOnly && session?.agent?.status === 'active' && session.agent.on_chain !== false;
   const live = useLivePortfolio(session?.address || null, session?.network);
 
   const data = live.data || demo;
@@ -190,6 +191,7 @@ export default function PortfolioDashboard() {
     live.patchPositions(shownPositions.current);
   }, [live.patchPositions]);
   const tradeDisabledReason = !connected ? 'Connect a Hyperliquid wallet (below) to trade BTC and ETH from Quentra.'
+    : viewOnly ? 'This phone is view-only. Trade from the browser where your wallet is.'
     : isDemo ? 'Your Hyperliquid account could not be loaded, so trading is paused. Try Refresh.'
     : 'Approve the trading agent in the wallet card to place orders. You can preview an order meanwhile.';
 
@@ -205,7 +207,10 @@ export default function PortfolioDashboard() {
                   <span className="w-2 h-2 rounded-full" style={{ background: 'var(--apple-green)' }} aria-hidden="true" />
                   Hyperliquid · <span className="font-mono">{shortAddress(session.address)}</span>
                 </span>
-                <NetworkSwitch network={session.network} networks={session.networks} onSwitched={setSession} />
+                {viewOnly
+                  ? <Pill tone={session.network === 'mainnet' ? 'green' : 'orange'}>{session.network === 'mainnet' ? 'Mainnet' : 'Testnet'}</Pill>
+                  : <NetworkSwitch network={session.network} networks={session.networks} onSwitched={setSession} />}
+                {viewOnly && <Pill tone="blue">View only</Pill>}
                 {agentActive && <Pill tone="green">Agent wallet · trade-only</Pill>}
               </>
             ) : (
@@ -219,7 +224,15 @@ export default function PortfolioDashboard() {
         {!waiting && <StatusBanner isDemo={isDemo} connected={connected} live={live} />}
       </header>
 
-      <WalletConnectCard onSession={setSession} network={session?.network} />
+      {viewOnly && (
+        <p role="note" className="rounded-2xl px-3.5 py-2.5 text-[12px] text-apple-muted leading-snug" style={{ background: tint('--apple-blue', 8) }}>
+          <b className="text-apple-text">This phone is view-only.</b> Your positions, orders and automation update here. To trade or change settings, use the browser where your wallet is.
+        </p>
+      )}
+      {/* Stays mounted while view-only: it owns the session state shown on this page. */}
+      <div className={viewOnly ? 'hidden' : undefined}>
+        <WalletConnectCard onSession={setSession} network={session?.network} />
+      </div>
 
       {/* Everything below belongs to one network: switching remounts it so every card reloads. */}
       <React.Fragment key={connected ? network : 'signed-out'}>
@@ -263,7 +276,11 @@ export default function PortfolioDashboard() {
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 gap-4 min-w-0">
               {isDemo
                 ? <AutomationCard automation={automation} onToggle={onToggle} />
-                : <LiveAutomationCard network={session?.network} onAlgos={setLiveAlgos} refreshKey={actionTick} />}
+                : (
+                  <fieldset disabled={viewOnly} className="min-w-0 border-0 p-0 m-0">
+                    <LiveAutomationCard network={session?.network} onAlgos={setLiveAlgos} refreshKey={actionTick} />
+                  </fieldset>
+                )}
               <AllocationCard automation={automation} exposure={data.exposure} />
               <ActivityCard activity={data.activity} note={isDemo ? undefined : 'Latest orders on this account'} />
               <MonthlyReturnsCard monthly={data.monthly} />

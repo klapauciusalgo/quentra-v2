@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Quentra iPhone widget</title>
+<meta name="robots" content="noindex">
+<link rel="icon" href="/icons/icon-192.png">
+<style>
+:root{--bg:#F5F5F7;--card:#fff;--text:#1D1D1F;--muted:#5F5F65;--line:rgba(0,0,0,.09);--blue:#0066CC;--red:#C62828}
+@media (prefers-color-scheme:dark){:root{--bg:#07080A;--card:#16171F;--text:#F5F5F7;--muted:#A1A1A8;--line:rgba(255,255,255,.12);--blue:#4DA3FF;--red:#FF6159}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font:16px/1.5 -apple-system,BlinkMacSystemFont,"SF Pro Text",system-ui,sans-serif;-webkit-text-size-adjust:100%}
+main{max-width:560px;margin:0 auto;padding:max(24px,env(safe-area-inset-top)) 20px max(40px,env(safe-area-inset-bottom))}
+.back{display:inline-block;padding:10px 0;color:var(--blue);text-decoration:none}
+h1{font-size:28px;line-height:1.2;letter-spacing:-.02em;margin:12px 0 8px}
+p{margin:0}.intro,.note{color:var(--muted)}
+ol{list-style:none;margin:24px 0;padding:0;background:var(--card);border:1px solid var(--line);border-radius:18px}
+li{padding:18px;border-top:1px solid var(--line)}li:first-child{border:0}
+h2{font-size:17px;line-height:1.35;margin:0 0 4px}
+li p{color:var(--muted);font-size:15px}
+.btn{display:block;width:100%;min-height:48px;margin-top:12px;padding:12px 16px;border:0;border-radius:12px;background:#0066CC;color:#fff;font:600 16px/1.4 inherit;font-family:inherit;text-align:center;text-decoration:none;cursor:pointer}
+.btn.second{background:transparent;color:var(--blue);box-shadow:inset 0 0 0 1px var(--line)}
+.btn:focus-visible,a:focus-visible,textarea:focus-visible{outline:3px solid var(--blue);outline-offset:2px}
+.btn:disabled{opacity:.6}
+#status{font-size:15px;margin-top:10px}#status.bad{color:var(--red)}
+textarea{width:100%;height:120px;margin-top:10px;border:1px solid var(--line);border-radius:10px;background:var(--bg);color:var(--text);font:12px/1.4 ui-monospace,monospace}
+b{color:var(--text)}.note{font-size:14px}.note+.note{margin-top:10px}
+</style>
+</head>
+<body>
+<main>
+<a class="back" href="/app">Open Quentra</a>
+<h1>Quentra widget for iPhone</h1>
+<p class="intro">Your equity and four algos: B48 Runner and Aurelis V2 on BTC, Aurelis and B48 Runner on ETH. Open this page on your iPhone (iOS 17 or later).</p>
+<ol>
+<li><h2>1. Install Scriptable</h2><p>A free app that runs the widget.</p><a class="btn second" href="https://apps.apple.com/app/scriptable/id1405459188">Get Scriptable in the App Store</a></li>
+<li><h2>2. Copy the script</h2><p>It is already set to this Quentra address.</p><button class="btn" id="copy" type="button" disabled>Copy script</button><p id="status" role="status"></p><textarea id="script" readonly hidden aria-label="Widget script"></textarea></li>
+<li><h2>3. Paste it in Scriptable</h2><p>Tap the button for a new script and paste. Then tap the name at the top and call it <b>Quentra</b>.</p><a class="btn second" href="scriptable:///add">New script in Scriptable</a></li>
+<li><h2>4. Link your account</h2><p>On your computer, open Quentra, then the bell, the gear and <b>iPhone widget</b> to get a code. In Scriptable, tap the play button and enter the code.</p></li>
+<li><h2>5. Add it to the Home Screen</h2><p>Touch and hold the Home Screen, tap <b>Edit</b>, then <b>Add Widget</b>, and choose <b>Scriptable</b> in the medium or large size. Touch and hold the new widget, tap <b>Edit Widget</b> and set Script to <b>Quentra</b>.</p></li>
+<li><h2>6. Lock Screen (optional)</h2><p>Touch and hold the Lock Screen, tap <b>Customize</b>, add a <b>Scriptable</b> widget, then tap it and set Script to <b>Quentra</b>. The round one shows the distance to your stop. Set Parameter to <b>algos</b> to count active algos, or to <b>altseason</b>. Lock Screen widgets can be seen without unlocking your iPhone.</p></li>
+</ol>
+<p class="note">iOS decides when a widget updates, usually every 10 minutes or more. The time on the widget says how old the numbers are. For signals and orders, rely on notifications.</p>
+<p class="note"><b>Updating the widget?</b> Copy the script again and paste it over the old one. No new code is needed.</p>
+<p class="note">A filled dot means the algo is in a trade, a ring means it is waiting. <b>Auto</b> means Quentra places its orders in your account.</p>
+<p class="note">The widget can only read this summary. It cannot trade. Remove it at any time in Quentra under Notifications, iPhone widget.</p>
+</main>
+<script>
+(function () {
+  var button = document.getElementById('copy'), box = document.getElementById('script'), status = document.getElementById('status');
+  function say(text, bad) { status.textContent = text; status.className = bad ? 'bad' : ''; }
+  function manual() {
+    box.hidden = false; box.focus(); box.select(); box.setSelectionRange(0, box.value.length);
+    say('Copying is blocked here. The script is selected below: choose Copy.', true);
+  }
+  fetch('/quentra-widget.js', { cache: 'no-store' }).then(function (r) {
+    if (!r.ok) throw new Error(r.status);
+    return r.text();
+  }).then(function (text) {
+    box.value = text.replace('__QUENTRA_SERVER__', location.origin);
+    button.disabled = false;
+  }).catch(function () { say('The script could not be loaded. Reload this page.', true); });
+  button.addEventListener('click', function () {
+    if (!navigator.clipboard) { manual(); return; }
+    navigator.clipboard.writeText(box.value).then(function () { say('Copied. Continue with step 3.'); }, manual);
+  });
+})();
+</script>
+</body>
+</html>

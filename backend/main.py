@@ -464,6 +464,23 @@ async def lifespan(app: FastAPI):
     # Live algo signals -> Hyperliquid orders for wallets that switched automation on.
     from execution_api import executor as _executor
     binance_manager.listeners.append(_executor().submit)
+    # Phone and desktop notifications: algo signals, order results, altseason changes.
+    import push_api
+    from execution_api import exec_store as _exec_store
+    push_service = push_api.service()
+    push_service.start()
+    binance_manager.listeners.append(push_service.on_signal)
+    _exec_store().listeners.append(push_service.on_order)
+
+    async def _altseason_loop():
+        from altseason_api import load_document
+        while True:
+            try:
+                _, doc = await asyncio.to_thread(load_document)
+                push_service.check_altseason(str(doc["state"]), str(doc.get("last_date") or ""))
+            except Exception as exc:
+                logger.error(f"Altseason notification check failed: {exc}")
+            await asyncio.sleep(300)
 
     async def _reconcile_loop():
         from executor import COINS
@@ -484,6 +501,7 @@ async def lifespan(app: FastAPI):
             await asyncio.sleep(300)
 
     reconcile_task = asyncio.create_task(_reconcile_loop())
+    altseason_task = asyncio.create_task(_altseason_loop())
     ticker_task = asyncio.create_task(binance_manager.start_ticker_stream())
     kline_task = asyncio.create_task(binance_manager.start_kline_stream())
     
@@ -494,7 +512,9 @@ async def lifespan(app: FastAPI):
     ticker_task.cancel()
     kline_task.cancel()
     reconcile_task.cancel()
+    altseason_task.cancel()
     await asyncio.gather(ticker_task, kline_task, return_exceptions=True)
+    await push_service.stop()
 
 # The interactive docs load scripts from a CDN on the origin that holds wallet
 # sessions, so they are off unless the operator asks for them.
@@ -535,6 +555,14 @@ from position_api import router as position_router
 app.include_router(position_router)
 from order_api import router as order_router
 app.include_router(order_router)
+# Push notifications and their settings.
+from push_api import router as push_router
+app.include_router(push_router)
+# iPhone home-screen widget: one read-only summary behind its own token.
+import widget_api
+app.include_router(widget_api.router)
+widget_api.configure(hl_client=lambda net: _hl_client(net),
+                     catalogs=lambda: {"BTCUSDT": STRATEGIES_CATALOG, "ETHUSDT": STRATEGIES_CATALOG_ETH})
 # Altseason early-warning dashboard (public, read-only research snapshot).
 from altseason_api import router as altseason_router
 app.include_router(altseason_router)
@@ -991,10 +1019,12 @@ async def request_is_admin(request: Request) -> bool:
 async def require_admin(request: Request) -> None:
     """Gate for actions that change state shared by every user. Closing a signal
     also closes the Hyperliquid positions of everyone automating that algo."""
-    from wallet_api import require_same_origin
+    from wallet_api import require_same_origin, session_scope
     require_same_origin(request)
     if not await request_has_authenticated_user(request):
         raise HTTPException(status_code=401, detail="Authentication required")
+    if session_scope(request) == "linked":
+        raise HTTPException(status_code=403, detail="This device is linked for viewing only")
     if not await request_is_admin(request):
         raise HTTPException(status_code=403, detail="Admin access required")
 
@@ -1544,11 +1574,48 @@ async def serve_app_spa():
     raise HTTPException(status_code=404, detail="Frontend build not found")
 
 
+# Installable app (PWA). The service worker must live at the root to control the
+# whole site, and must never be cached or phones would keep an old version.
+_PWA_FILES = {
+    "sw.js": ("text/javascript", "no-cache"),
+    "manifest.webmanifest": ("application/manifest+json", "no-cache"),
+    "offline.html": ("text/html", "no-cache"),
+    "apple-touch-icon.png": ("image/png", "public, max-age=86400"),
+    "quentra-widget.js": ("text/javascript", "no-cache"),
+}
+
+
+def _pwa_file(name: str):
+    media_type, cache = _PWA_FILES[name]
+
+    async def serve():
+        path = os.path.join(FRONTEND_DIST_DIR, name)
+        if not os.path.exists(path):
+            raise HTTPException(status_code=404, detail="Not Found")
+        return FileResponse(path, media_type=media_type, headers={"Cache-Control": cache})
+    return serve
+
+
+for _name in _PWA_FILES:
+    app.add_api_route(f"/{_name}", _pwa_file(_name), methods=["GET", "HEAD"], include_in_schema=False)
+
+
+@app.get("/widget", include_in_schema=False)
+async def serve_widget_setup():
+    """How to install the iPhone widget. Public: the script holds no account data."""
+    path = os.path.join(FRONTEND_DIST_DIR, "widget.html")
+    if not os.path.exists(path):
+        raise HTTPException(status_code=404, detail="Not Found")
+    with open(path, encoding="utf-8") as fh:
+        page = fh.read()
+    return Response(page, media_type="text/html", headers={**NO_CACHE_HEADERS, "Content-Security-Policy": security.page_csp(page)})
+
+
 # Static assets are mounted explicitly so the browser can load the shell while
 # unknown browser paths fall through to the branded React 404 document below.
 if os.path.exists(FRONTEND_DIST_DIR):
     logger.info(f"Mounting static frontend assets from {FRONTEND_DIST_DIR}")
-    for asset_dir in ("assets", "videos", "snapshots"):
+    for asset_dir in ("assets", "videos", "snapshots", "icons"):
         asset_path = os.path.join(FRONTEND_DIST_DIR, asset_dir)
         if os.path.exists(asset_path):
             app.mount(

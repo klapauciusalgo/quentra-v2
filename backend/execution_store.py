@@ -3,6 +3,7 @@ as wallet sessions). One row per (wallet, network, algo, coin)."""
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 import time
@@ -10,6 +11,8 @@ from pathlib import Path
 from typing import Optional
 
 from wallet_store import DEFAULT_DB
+
+logger = logging.getLogger("quentra_executor")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS exec_settings (
@@ -69,6 +72,7 @@ CREATE INDEX IF NOT EXISTS exec_log_owner ON exec_log (address, network, id);
 
 class ExecutionStore:
     def __init__(self, db_path: Path | str = DEFAULT_DB):
+        self.listeners: list = []  # called with every new log row (push notifications)
         self._db_path = Path(db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
@@ -186,9 +190,24 @@ class ExecutionStore:
     # ------------------------------------------------------------------ log
     def log(self, address: str, network: str, action: str, detail: str, *, ok: bool = True, strategy_id: Optional[str] = None,
             coin: Optional[str] = None, data: Optional[dict] = None) -> None:
+        now = time.time()
         with self._lock, self._conn() as c:
-            c.execute("INSERT INTO exec_log (address, network, strategy_id, coin, action, ok, detail, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                      (address, network, strategy_id, coin, action, int(ok), detail, json.dumps(data) if data else None, time.time()))
+            cur = c.execute("INSERT INTO exec_log (address, network, strategy_id, coin, action, ok, detail, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            (address, network, strategy_id, coin, action, int(ok), detail, json.dumps(data) if data else None, now))
+        row = {"id": cur.lastrowid, "address": address, "network": network, "strategy_id": strategy_id, "coin": coin,
+               "action": action, "ok": ok, "detail": detail, "data": data, "created_at": now}
+        for listener in self.listeners:
+            try:
+                listener(row)
+            except Exception:  # a notification problem must never interrupt an order flow
+                logger.exception("Execution-log listener failed")
+
+    def order_log(self, address: str, limit: int = 200) -> list[dict]:
+        """Automation results on every network, newest first (manual actions and settings left out)."""
+        with self._conn() as c:
+            rows = c.execute("SELECT * FROM exec_log WHERE address = ? AND action IN ('open', 'close', 'partial', 'skip', 'error', 'stop') "
+                             "ORDER BY id DESC LIMIT ?", (address, limit)).fetchall()
+        return [dict(r, ok=bool(r["ok"]), data=json.loads(r["data"]) if r["data"] else None) for r in rows]
 
     def missed_signals(self, address: str, network: str, since: float, limit: int = 10) -> list[dict]:
         """Algo signals this wallet did not act on because automated trading was off (newest first)."""

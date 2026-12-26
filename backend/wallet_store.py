@@ -24,6 +24,12 @@ BACKEND_DIR = Path(__file__).resolve().parent
 DEFAULT_DB = BACKEND_DIR / "runtime" / "wallet.db"
 DEFAULT_KEY_FILE = BACKEND_DIR / "runtime" / "secrets" / "agent_master.key"
 SESSION_TTL_S = 7 * 24 * 3600
+LINKED_TTL_S = 90 * 24 * 3600   # view-only phone sessions
+WIDGET_TTL_S = 90 * 24 * 3600   # home-screen widgets; renewed while the widget is in use
+# Browser sessions. A 'widget' token is not one: it opens only the widget's own endpoint.
+BROWSER_SCOPES = ("full", "linked")
+LINK_CODE_TTL_S = 10 * 60
+LINK_ALPHABET = "23456789ABCDEFGHJKMNPQRSTVWXYZ"  # no 0/O, 1/I/L, U
 MAX_SESSIONS_PER_WALLET = 10
 PLANS = {"regular", "pro"}
 
@@ -38,6 +44,11 @@ CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY,
     address TEXT NOT NULL,
     created_at REAL NOT NULL,
+    expires_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS link_codes (
+    address TEXT PRIMARY KEY,
+    code_hash TEXT NOT NULL UNIQUE,
     expires_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS wallet_plans (
@@ -83,6 +94,9 @@ class WalletStore:
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         with self._conn() as c:
             c.executescript(SCHEMA)
+            # 'full': signed with the wallet. 'linked': a phone paired with a code, view-only.
+            if "scope" not in {r["name"] for r in c.execute("PRAGMA table_info(sessions)")}:
+                c.execute("ALTER TABLE sessions ADD COLUMN scope TEXT NOT NULL DEFAULT 'full'")
         try:
             os.chmod(self._db_path, 0o600)
         except OSError:
@@ -135,26 +149,76 @@ class WalletStore:
         return row["message"]
 
     # ------------------------------------------------------------- sessions
-    def create_session(self, address: str, ttl_s: int = SESSION_TTL_S) -> str:
+    def create_session(self, address: str, ttl_s: int = SESSION_TTL_S, scope: str = "full") -> str:
         token = secrets.token_urlsafe(32)
         now = time.time()
         with self._lock, self._conn() as c:
             c.execute("DELETE FROM sessions WHERE expires_at < ?", (now,))
-            c.execute("INSERT INTO sessions VALUES (?, ?, ?, ?)", (_hash(token), address, now, now + ttl_s))
-            # Cap concurrent sessions per wallet: the oldest ones are signed out.
-            c.execute("""DELETE FROM sessions WHERE address = ? AND token_hash NOT IN (
-                           SELECT token_hash FROM sessions WHERE address = ? ORDER BY created_at DESC LIMIT ?)""",
-                      (address, address, MAX_SESSIONS_PER_WALLET))
+            c.execute("INSERT INTO sessions (token_hash, address, created_at, expires_at, scope) VALUES (?, ?, ?, ?, ?)",
+                      (_hash(token), address, now, now + ttl_s, scope))
+            # Cap concurrent sessions per wallet and kind: the oldest ones are signed out.
+            # Counted per kind so that computer sign-ins never push out a phone or a widget.
+            c.execute("""DELETE FROM sessions WHERE address = ? AND scope = ? AND token_hash NOT IN (
+                           SELECT token_hash FROM sessions WHERE address = ? AND scope = ? ORDER BY created_at DESC LIMIT ?)""",
+                      (address, scope, address, scope, MAX_SESSIONS_PER_WALLET))
         return token
 
-    def session_address(self, token: Optional[str]) -> Optional[str]:
+    def session(self, token: Optional[str], scopes: tuple = BROWSER_SCOPES) -> Optional[dict]:
+        """{address, scope, expires_at, token_hash} of a valid session of these kinds, else None."""
         if not token:
             return None
         with self._conn() as c:
-            row = c.execute("SELECT address, expires_at FROM sessions WHERE token_hash = ?", (_hash(token),)).fetchone()
-        if not row or row["expires_at"] < time.time():
+            row = c.execute("SELECT * FROM sessions WHERE token_hash = ?", (_hash(token),)).fetchone()
+        if not row or row["expires_at"] < time.time() or row["scope"] not in scopes:
             return None
-        return row["address"]
+        return dict(row)
+
+    # -------------------------------------------------------------- widgets
+    def widget_session(self, token: Optional[str]) -> Optional[dict]:
+        """Session of a home-screen widget; one in use never expires (renewed at most daily)."""
+        row = self.session(token, ("widget",))
+        if row and row["expires_at"] < time.time() + WIDGET_TTL_S - 24 * 3600:
+            with self._lock, self._conn() as c:
+                c.execute("UPDATE sessions SET expires_at = ? WHERE token_hash = ?", (time.time() + WIDGET_TTL_S, row["token_hash"]))
+        return row
+
+    def widgets(self, address: str) -> list[dict]:
+        with self._conn() as c:
+            rows = c.execute("SELECT token_hash, created_at FROM sessions WHERE address = ? AND scope = 'widget' AND expires_at >= ? "
+                             "ORDER BY created_at DESC", (address, time.time())).fetchall()
+        return [{"id": r["token_hash"][:16], "created_at": r["created_at"]} for r in rows]
+
+    def delete_widget(self, address: str, widget_id: str) -> bool:
+        with self._lock, self._conn() as c:
+            return c.execute("DELETE FROM sessions WHERE address = ? AND scope = 'widget' AND substr(token_hash, 1, 16) = ?",
+                             (address, widget_id)).rowcount > 0
+
+    def session_address(self, token: Optional[str]) -> Optional[str]:
+        row = self.session(token)
+        return row["address"] if row else None
+
+    # ---------------------------------------------------------- phone links
+    def create_link_code(self, address: str) -> str:
+        """Single-use pairing code. A new code replaces the wallet's previous one."""
+        code = "".join(secrets.choice(LINK_ALPHABET) for _ in range(8))
+        now = time.time()
+        with self._lock, self._conn() as c:
+            c.execute("DELETE FROM link_codes WHERE expires_at < ?", (now,))
+            c.execute("INSERT INTO link_codes VALUES (?, ?, ?) ON CONFLICT(address) DO UPDATE SET code_hash = excluded.code_hash, "
+                      "expires_at = excluded.expires_at", (address, _hash(code), now + LINK_CODE_TTL_S))
+        return code
+
+    def take_link_code(self, code: str) -> Optional[str]:
+        """Consume a code; returns the wallet it belongs to."""
+        with self._lock, self._conn() as c:
+            row = c.execute("SELECT address, expires_at FROM link_codes WHERE code_hash = ?", (_hash(code),)).fetchone()
+            c.execute("DELETE FROM link_codes WHERE code_hash = ?", (_hash(code),))
+        return row["address"] if row and row["expires_at"] >= time.time() else None
+
+    def link_pending(self, address: str) -> bool:
+        with self._conn() as c:
+            return c.execute("SELECT 1 FROM link_codes WHERE address = ? AND expires_at >= ?",
+                             (address, time.time())).fetchone() is not None
 
     # ---------------------------------------------------------------- plans
     def plan(self, address: str) -> str:
@@ -193,6 +257,7 @@ class WalletStore:
     def delete_sessions_for(self, address: str) -> int:
         """Sign a wallet out everywhere. Returns the number of sessions removed."""
         with self._lock, self._conn() as c:
+            c.execute("DELETE FROM link_codes WHERE address = ?", (address,))
             return c.execute("DELETE FROM sessions WHERE address = ?", (address,)).rowcount
 
     def delete_session(self, token: Optional[str]) -> None:

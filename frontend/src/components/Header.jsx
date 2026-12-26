@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { formatPrice, formatPercent, playRetroSound, isAudioEnabled, toggleAudio } from '../utils/formatters';
-import { Volume2, VolumeX, Zap, Sun, Moon, Compass, LogOut, User, ChevronDown, ShieldCheck } from 'lucide-react';
+import { Volume2, VolumeX, Zap, Sun, Moon, Compass, LogOut, User, ChevronDown, ShieldCheck, BellRing } from 'lucide-react';
 import NotificationBell from './NotificationBell';
 import AlgoSearchBar from './AlgoSearchBar';
 import { useAuth } from '../context/AuthContext';
@@ -19,7 +19,7 @@ export default function Header({
   selectedStrategyId,
   onOpenAlgo,
 }) {
-  const { user, isAuthenticated, logout, logoutEverywhere, openAuthModal, openUpgrade, isPro, isLocalAdmin } = useAuth();
+  const { user, isAuthenticated, logout, logoutEverywhere, openAuthModal, openUpgrade, isPro, isLocalAdmin, isLinked } = useAuth();
   const [showUserMenu, setShowUserMenu] = useState(false);
   const userMenuRef = useRef(null);
   const [audioActive, setAudioActive] = useState(true);
@@ -261,7 +261,7 @@ export default function Header({
                     setShowUserMenu((prev) => !prev);
                   }}
                   className="flex items-center gap-2 p-1 pl-2 pr-2.5 bg-black/[0.04] dark:bg-white/[0.06] hover:bg-black/[0.08] dark:hover:bg-white/[0.1] active:scale-[0.98] border border-black/[0.08] dark:border-white/[0.08] rounded-full text-xs transition-all cursor-pointer"
-                  title="Menu Profil Trader"
+                  title="Account menu"
                 >
                   {user?.avatar_url ? (
                     <img src={user.avatar_url} alt="" className="w-5 h-5 rounded-full object-cover" />
@@ -311,7 +311,21 @@ export default function Header({
                       </div>
                     )}
 
+                    {isLinked && (
+                      <p className="px-1 text-[11px] text-apple-muted leading-snug">This device is linked for viewing and notifications. Trade from the browser where your wallet is.</p>
+                    )}
+
                     <div className="border-t border-apple-border/60 pt-2">
+                      {user?.provider === 'wallet' && signalCenter.onOpenSettings && (
+                        <button
+                          type="button"
+                          onClick={() => { playRetroSound('select'); setShowUserMenu(false); signalCenter.onOpenSettings(); }}
+                          className="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-apple-text hover:bg-black/[0.04] dark:hover:bg-white/[0.06] transition-colors font-medium cursor-pointer"
+                        >
+                          <BellRing className="w-4 h-4" />
+                          <span>{isLinked ? 'Notifications' : 'Notifications and phone'}</span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={async () => {

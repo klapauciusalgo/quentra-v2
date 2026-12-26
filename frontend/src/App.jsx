@@ -8,7 +8,7 @@ import StrategyDetail from './components/StrategyDetail';
 import RiskCalculator from './components/RiskCalculator';
 import SignalRadar from './components/SignalRadar';
 import { playRetroSound } from './utils/formatters';
-import { Bell, BarChart3, Compass, ShieldCheck, Grid, Wallet, Orbit } from 'lucide-react';
+import { BarChart3, Compass, ShieldCheck, Grid, Wallet, Orbit } from 'lucide-react';
 import PortfolioDashboard from './components/portfolio/PortfolioDashboard';
 import AltseasonDashboard from './components/altseason/AltseasonDashboard';
 import { API_BASE, getWsUrl } from './config';
@@ -36,6 +36,14 @@ import AuthModal from './components/AuthModal';
 import UpgradeModal from './components/UpgradeModal';
 import NotFoundPage from './components/NotFoundPage';
 import Footer from './components/Footer';
+import ToastStack from './components/notifications/ToastStack';
+import NotificationSettings from './components/notifications/NotificationSettings';
+import useOrderActivity from './components/notifications/useOrderActivity';
+import { onWorkerMessage, parseAppLink } from './utils/pwa';
+
+// A notification can start the app on a given algo, coin or page.
+const START_LINK = typeof window !== 'undefined' ? parseAppLink(window.location.pathname + window.location.search) : parseAppLink('');
+const START_ASSET = START_LINK.asset || 'BTCUSDT';
 
 const getRouteMode = (pathname = '/') => {
   const normalizedPath = pathname.replace(/\/+$/, '') || '/';
@@ -85,6 +93,9 @@ const DEFAULT_FLOOR_STATE = {
   },
 };
 
+const findAlgo = (id) => [strategiesData, strategiesDataEth].flatMap((list) => list || []).find((s) => s.id === id);
+const isKnownAlgo = (id) => Boolean(findAlgo(id));
+
 function TradingApp() {
   const { isAuthenticated, isLoading, openAuthModal, session, user } = useAuth();
   const authTokenRef = useRef(null);
@@ -102,8 +113,8 @@ function TradingApp() {
     authTokenRef.current = session?.access_token || null;
   }, [session?.access_token]);
 
-  const [selectedAsset, setSelectedAsset] = useState('BTCUSDT');
-  const selectedAssetRef = useRef('BTCUSDT');
+  const [selectedAsset, setSelectedAsset] = useState(START_ASSET);
+  const selectedAssetRef = useRef(START_ASSET);
   useEffect(() => {
     selectedAssetRef.current = selectedAsset;
   }, [selectedAsset]);
@@ -140,19 +151,13 @@ function TradingApp() {
     volume_24h: 18905.45,
   });
   const [floor, setFloor] = useState(DEFAULT_FLOOR_STATE);
-  const [strategies, setStrategies] = useState(() => stripLiveState(strategiesData || []));
-  const catalogSymbolRef = useRef('BTCUSDT');
+  const [strategies, setStrategies] = useState(() => stripLiveState((START_ASSET === 'ETHUSDT' ? strategiesDataEth : strategiesData) || []));
+  const catalogSymbolRef = useRef(START_ASSET);
   const [selectedStrategyId, setSelectedStrategyId] = useState(() => {
-    if (typeof window !== 'undefined') {
-      const params = new URLSearchParams(window.location.search);
-      const urlStrat = params.get('strategy') || params.get('algo');
-      if (urlStrat && (strategiesData || []).some((s) => s.id === urlStrat)) {
-        return urlStrat;
-      }
-    }
+    if (START_LINK.strategy && isKnownAlgo(START_LINK.strategy)) return START_LINK.strategy;
     return 'pippo-30m-new-gen';
   });
-  const [timeframe, setTimeframe] = useState('30m');
+  const [timeframe, setTimeframe] = useState(() => findAlgo(START_LINK.strategy)?.timeframe?.toLowerCase() || '30m');
   
   // Primary View Mode: landing, dashboard, or not-found.
   const [viewMode, setViewMode] = useState(() => {
@@ -163,12 +168,15 @@ function TradingApp() {
   });
 
   // View Filter Segment: 'all' | 'chart' | 'catalog' | 'risk'
-  const [activeView, setActiveView] = useState('all');
+  const [activeView, setActiveView] = useState(START_LINK.view || 'all');
 
   // Modals & Banners
   const [detailStrategyId, setDetailStrategyId] = useState(null);
   const [isDetailOpen, setIsDetailOpen] = useState(false);
-  const [bannerAlert, setBannerAlert] = useState(null);
+  const [toasts, setToasts] = useState([]);
+  const addToast = (toast) => setToasts((prev) => [toast, ...prev.filter((t) => t.id !== toast.id)].slice(0, 3));
+  const closeToast = (id) => setToasts((prev) => prev.filter((t) => t.id !== id));
+  const [isPushSettingsOpen, setIsPushSettingsOpen] = useState(false);
 
   // Active Working Signals (BUY / SELL) & Notification Events
   const [activeSignals, setActiveSignals] = useState([]);
@@ -236,39 +244,31 @@ function TradingApp() {
 
   const announceSignalEvents = (freshEvents) => {
     if (!freshEvents.length) return;
-    const [latest] = freshEvents;
-    const assetLabel = latest.asset === 'ETHUSDT' ? 'ETH' : 'BTC';
-    let banner;
-    if (freshEvents.length > 1) {
-      playRetroSound('signal');
-      banner = {
-        title: `${freshEvents.length} NEW ALGO EVENTS`,
-        strategy: freshEvents
-          .slice(0, 3)
-          .map((event) => `${event.strategy_name} ${event.type === 'ALGO_ACTIVATED' ? 'ACTIVE' : 'INACTIVE'}`)
-          .join(' · '),
-        price: latest.price,
-      };
-    } else if (latest.type === 'ALGO_ACTIVATED') {
-      playRetroSound('signal');
-      banner = {
-        title: `ALGO ACTIVE: ${latest.strategy_name} ${latest.action} (${assetLabel})`,
-        strategy: `Entry @ $${Number(latest.price || 0).toLocaleString()}`,
-        price: latest.price,
-      };
-    } else {
-      playRetroSound('alert');
-      const pnl = Number(latest.pnl_pct);
-      banner = {
-        title: `ALGO INACTIVE: ${latest.strategy_name} closed (${assetLabel})`,
-        strategy: `Exit @ $${Number(latest.price || 0).toLocaleString()}${
-          Number.isFinite(pnl) ? ` · PnL ${pnl > 0 ? '+' : ''}${pnl.toFixed(2)}%` : ''
-        }`,
-        price: latest.price,
-      };
+    const isEntry = (event) => event.type === 'ALGO_ACTIVATED';
+    playRetroSound(freshEvents.some(isEntry) ? 'signal' : 'alert');
+    if (freshEvents.length > 3) {
+      addToast({
+        id: `signals:${freshEvents[0].event_key}`,
+        tone: 'info',
+        title: `${freshEvents.length} new algo signals`,
+        body: freshEvents.slice(0, 4).map((event) => `${event.strategy_name} ${isEntry(event) ? event.action : 'closed'}`).join(' · '),
+      });
+      return;
     }
-    setBannerAlert(banner);
-    setTimeout(() => setBannerAlert(null), 7000);
+    freshEvents.forEach((event) => {
+      const coin = event.asset === 'ETHUSDT' ? 'ETH' : 'BTC';
+      const at = Number(event.price) > 0 ? ` $${Number(event.price).toLocaleString('en-US', { maximumFractionDigits: 2 })}` : '';
+      const pnl = event.pnl_pct == null ? NaN : Number(event.pnl_pct);
+      const path = `/app?strategy=${encodeURIComponent(event.strategy_id)}&asset=${event.asset}`;
+      if (isEntry(event)) {
+        addToast({ id: event.event_key, tone: event.action === 'SELL' ? 'sell' : 'buy', path,
+          title: `${event.action} ${coin} · ${event.strategy_name}`, body: `Algo signal · ${event.direction === 'SHORT' ? 'Short' : 'Long'} entry${at} · ${event.timeframe}` });
+      } else {
+        addToast({ id: event.event_key, tone: pnl > 0 ? 'win' : pnl < 0 ? 'loss' : 'info', path,
+          title: `${event.strategy_name} closed ${coin}${Number.isFinite(pnl) ? ` ${pnl > 0 ? '+' : ''}${pnl.toFixed(2)}%` : ''}`,
+          body: `Algo signal · Exit${at} · ${event.timeframe}` });
+      }
+    });
   };
 
   const pushLiveSignalEvent = (event) => {
@@ -325,12 +325,12 @@ function TradingApp() {
         if (fresh.length) {
           const note = radarNotification(fresh[0]);
           playRetroSound(fresh[0].event === 'EXIT_NEAR' ? 'alert' : 'select');
-          setBannerAlert({
-            title: fresh.length > 1 ? `${fresh.length} RADAR ALERTS · ${note.title}` : note.title,
-            strategy: note.detail,
-            price: fresh[0].level,
+          addToast({
+            id: fresh[0].event_key,
+            tone: fresh[0].event === 'EXIT_NEAR' ? 'warn' : 'info',
+            title: fresh.length > 1 ? `${fresh.length} radar alerts · ${note.title}` : note.title,
+            body: note.detail,
           });
-          setTimeout(() => setBannerAlert(null), 7000);
         }
       }
       knownRadarKeysRef.current = new Set(events.map((e) => e.event_key));
@@ -366,7 +366,14 @@ function TradingApp() {
     return mergeSignalEvents(signalFeed.events, [...liveSignalEvents, ...radarEvents])
       .filter((event) => !clearedAt || Date.parse(event.event_time) > clearedAt);
   }, [signalFeed.events, liveSignalEvents, radarEvents, signalsClearedAt]);
-  const unreadSignalCount = countUnreadEvents(signalEvents, signalsSeenAt);
+  const { items: orderActivity, refresh: refreshOrderActivity } = useOrderActivity(user?.address || null, (fresh) => {
+    playRetroSound(fresh.some((o) => o.tone === 'warn' || o.tone === 'alert') ? 'alert' : 'signal');
+    fresh.slice(0, 3).reverse().forEach((o) => addToast({ id: `order:${o.id}`, tone: o.tone, title: o.title, body: o.body, path: o.url }));
+  });
+  const refreshOrdersRef = useRef(refreshOrderActivity);
+  refreshOrdersRef.current = refreshOrderActivity;
+  const unreadOrderCount = orderActivity.filter((o) => o.ts > new Date(signalsSeenAt).getTime()).length;
+  const unreadSignalCount = countUnreadEvents(signalEvents, signalsSeenAt) + unreadOrderCount;
 
   // Theme Management (Light Mode is Default)
   const [theme, setTheme] = useState(() => {
@@ -383,6 +390,7 @@ function TradingApp() {
       document.documentElement.classList.remove('dark');
     }
     localStorage.setItem('quentra_theme', theme);
+    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', theme === 'dark' ? '#07080A' : '#F5F5F7');
   }, [theme]);
 
   // Synchronize URL route with viewMode and handle browser back / forward navigation
@@ -392,7 +400,7 @@ function TradingApp() {
       const routeMode = getRouteMode(p);
       const params = new URLSearchParams(window.location.search);
       const urlStrat = params.get('strategy') || params.get('algo');
-      if (urlStrat && (strategiesData || []).some((s) => s.id === urlStrat)) {
+      if (urlStrat && isKnownAlgo(urlStrat)) {
         setSelectedStrategyId(urlStrat);
       }
       if (routeMode === 'dashboard') {
@@ -589,7 +597,8 @@ function TradingApp() {
     setFloor(DEFAULT_FLOOR_STATE);
     replaceActiveSignals([]);
     setLiveKline(null);
-    setBannerAlert(null);
+    setToasts([]);
+    setIsPushSettingsOpen(false);
     // A new identity must never see the previous identity's algo activity.
     signalFeedRequestRef.current += 1;
     knownSignalKeysRef.current = null;
@@ -884,6 +893,7 @@ function TradingApp() {
             // Content-free ping: an algo just switched on/off. Pull the
             // authorized feed now instead of waiting for the next poll.
             refreshSignalFeed();
+            setTimeout(() => refreshOrdersRef.current(), 6000); // the orders follow the signal
             refreshRadar();
             refreshLiveState(selectedAssetRef.current, false);
           } else if (SIGNAL_EVENT_TYPES.has(msg.type)) {
@@ -892,6 +902,7 @@ function TradingApp() {
             const event = eventFromWsMessage(msg);
             pushLiveSignalEvent(event);
             refreshSignalFeed();
+            setTimeout(() => refreshOrdersRef.current(), 6000);
             const asset = event?.asset || msg.asset || 'BTCUSDT';
             if (asset === selectedAssetRef.current) {
               refreshLiveState(asset, msg.type === 'NEW_SIGNAL' || msg.type === 'SIGNAL_EXIT');
@@ -1033,11 +1044,33 @@ function TradingApp() {
     selectedStrategyRef.current = strategyId;
     if (asset && asset !== selectedAssetRef.current) {
       setSelectedStrategyId(strategyId);
+      const algoTimeframe = findAlgo(strategyId)?.timeframe;
+      if (algoTimeframe) setTimeframe(algoTimeframe.toLowerCase());
       handleSelectAsset(asset);
     } else {
       handleSelectStrategy(strategyId);
     }
   };
+
+  // Open what a notification points at: an algo on its coin, or a page.
+  const openAppLinkRef = useRef(() => {});
+  openAppLinkRef.current = (path) => {
+    if (!isAuthenticated) { openAuthModal(path); return; }
+    const { strategy, asset, view } = parseAppLink(path);
+    if (viewMode !== 'dashboard') handleEnterDashboard();
+    setIsPushSettingsOpen(false);
+    setIsDetailOpen(false);
+    if (view) setActiveView(view);
+    else if (strategy && isKnownAlgo(strategy)) {
+      setActiveView((current) => (current === 'all' ? current : 'chart'));
+      handleFocusAlgo(strategy, asset);
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+  useEffect(() => onWorkerMessage((msg) => {
+    if (msg.type === 'quentra:open') openAppLinkRef.current(msg.path);
+    else if (msg.type === 'quentra:push' && msg.kind === 'automation') refreshOrdersRef.current();
+  }), []);
 
   // Synchronize top header label with chart's latest candle close if no live WS ticks have arrived recently
   const handlePriceSyncFromChart = (chartPrice, chartSymbol) => {
@@ -1097,7 +1130,7 @@ function TradingApp() {
           </div>
           <div className="flex items-center gap-2 text-xs text-apple-muted font-medium">
             <span className="w-2 h-2 rounded-full bg-apple-blue animate-ping" />
-            <span>Memverifikasi sesi trading...</span>
+            <span>Checking your session…</span>
           </div>
         </div>
       </div>
@@ -1148,6 +1181,10 @@ function TradingApp() {
           nearEntries: nearEntryGroups,
           onOpen: markSignalsSeen,
           onClear: clearSignalEvents,
+          orders: orderActivity,
+          unreadOrders: unreadOrderCount,
+          onOpenOrder: () => { setActiveView('portfolio'); window.scrollTo({ top: 0, behavior: 'smooth' }); },
+          onOpenSettings: user?.address ? () => setIsPushSettingsOpen(true) : undefined,
         }}
         onGoToLanding={handleGoToLanding}
         selectedAsset={selectedAsset}
@@ -1157,25 +1194,8 @@ function TradingApp() {
         onOpenAlgo={handleOpenAlgoFromSearch}
       />
 
-      {/* Real-time Signal Alert Dynamic Banner */}
-      {bannerAlert && (
-        <div className="bg-apple-blue/15 border-b border-apple-blue/30 backdrop-blur-xl px-4 py-2.5 text-xs flex items-center justify-between animate-in slide-in-from-top duration-300">
-          <div className="max-w-[1500px] mx-auto w-full flex items-center justify-between">
-            <div className="flex items-center gap-2.5 text-white font-medium">
-              <span className="w-2 h-2 rounded-full bg-apple-cyan animate-ping" />
-              <Bell className="w-4 h-4 text-apple-cyan" />
-              <span className="font-semibold">{bannerAlert.title}</span>
-              <span className="text-apple-muted">/ {bannerAlert.strategy} @ ${bannerAlert.price?.toLocaleString()}</span>
-            </div>
-            <button
-              onClick={() => setBannerAlert(null)}
-              className="text-apple-muted hover:text-white text-xs px-2.5 py-1 rounded-full hover:bg-white/10 transition-colors cursor-pointer"
-            >
-              Dismiss
-            </button>
-          </div>
-        </div>
-      )}
+      <ToastStack toasts={toasts} onClose={closeToast} onOpen={(toast) => toast.path && openAppLinkRef.current(toast.path)} />
+      {isPushSettingsOpen && <NotificationSettings onClose={() => setIsPushSettingsOpen(false)} />}
 
       {/* Main Container */}
       <main className="flex-1 min-w-0 max-w-[1500px] mx-auto w-full px-3 sm:px-6 py-4 sm:py-6 space-y-5 sm:space-y-7">

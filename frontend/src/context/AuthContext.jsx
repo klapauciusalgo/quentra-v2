@@ -1,5 +1,8 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
-import { walletMe, walletLogout, walletLogoutAll, signInWithWallet } from '../utils/walletApi';
+import {
+  walletMe, walletLogout, walletLogoutAll, signInWithWallet, redeemLink as redeemLinkCode, fetchPush, savePushDevice,
+} from '../utils/walletApi';
+import { codeFromHash, disablePush, syncPush } from '../utils/pwa';
 import { getProvider, onWalletsChanged, providerFor, setPreferredWallet, shortAddress, startWalletDiscovery } from '../utils/wallet';
 
 startWalletDiscovery();
@@ -26,18 +29,34 @@ const localAdmin = () => ({
  * The signed-in wallet as the app's user. `plan` is 'regular' (default for
  * every wallet) or 'pro'. Display only: the server decides what each plan gets.
  */
-export const walletUser = (address, plan = 'regular') => ({
+export const walletUser = (address, plan = 'regular', scope = 'full') => ({
   id: address,
   address,
   email: address,
   full_name: shortAddress(address),
   avatar_url: null,
   provider: 'wallet',
+  scope: scope === 'linked' ? 'linked' : 'full',
   plan: plan === 'pro' ? 'pro' : 'regular',
   subscription_status: 'active',
 });
 
+/** "/app#link=CODE" (scanned from the computer): read once and removed from the address bar. */
+const takeLinkCode = () => {
+  if (typeof window === 'undefined') return null;
+  const code = codeFromHash(window.location.hash);
+  if (code) window.history.replaceState(window.history.state, '', window.location.pathname + window.location.search);
+  return code;
+};
+
+/** A signed-out browser must stop showing this wallet's notifications. */
+const stopPush = () => Promise.race([
+  disablePush().catch(() => null), // the server drops the device together with the session
+  new Promise((resolve) => setTimeout(resolve, 3000)),
+]);
+
 export function AuthProvider({ children }) {
+  const [linkCode] = useState(takeLinkCode);
   const [user, setUser] = useState(() => (LOCAL_ADMIN ? localAdmin() : null));
   const [isLoading, setIsLoading] = useState(!LOCAL_ADMIN);
   const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
@@ -45,9 +64,9 @@ export function AuthProvider({ children }) {
   const addressRef = useRef(null);
   const watchRef = useRef(null);
 
-  const applyAddress = useCallback((address, plan) => {
+  const applyAddress = useCallback((address, plan, scope) => {
     addressRef.current = address || null;
-    setUser(address ? walletUser(address, plan) : null);
+    setUser(address ? walletUser(address, plan, scope) : null);
   }, []);
 
   /** Re-read the server session (the httpOnly cookie is the source of truth). */
@@ -55,7 +74,7 @@ export function AuthProvider({ children }) {
     if (LOCAL_ADMIN) return user;
     try {
       const me = await walletMe(false);
-      applyAddress(me?.address, me?.plan);
+      applyAddress(me?.address, me?.plan, me?.scope);
       return me?.address ? { address: me.address, plan: me.plan || 'regular' } : null;
     } catch {
       applyAddress(null);
@@ -74,6 +93,7 @@ export function AuthProvider({ children }) {
 
   const logout = useCallback(async () => {
     if (LOCAL_ADMIN) return;
+    await stopPush();
     try { await walletLogout(); } catch { /* the session is dropped locally either way */ }
     applyAddress(null);
     goToLanding();
@@ -82,6 +102,7 @@ export function AuthProvider({ children }) {
   /** Sign this wallet out on every device and browser. */
   const logoutEverywhere = useCallback(async () => {
     if (LOCAL_ADMIN) return;
+    await stopPush();
     try { await walletLogoutAll(); } catch { /* fall back to this browser only */ await walletLogout().catch(() => {}); }
     applyAddress(null);
     goToLanding();
@@ -139,6 +160,21 @@ export function AuthProvider({ children }) {
     return address;
   }, [applyAddress, refreshSession]);
 
+  /** Phone sign-in with the code shown on a signed-in computer (view-only session). */
+  const redeemLink = useCallback(async (code) => {
+    const { address } = await redeemLinkCode(code);
+    applyAddress(address, 'regular', 'linked');
+    refreshSession();
+    setIsAuthModalOpen(false);
+    return address;
+  }, [applyAddress, refreshSession]);
+
+  // Keep the server's copy of this browser's subscription tied to the current sign-in.
+  const signedInAs = user?.address || null;
+  useEffect(() => {
+    if (signedInAs) syncPush(async () => (await fetchPush()).public_key, savePushDevice).catch(() => {});
+  }, [signedInAs]);
+
   const openAuthModal = useCallback((target = '/app') => {
     setAuthRedirectTarget(target);
     setIsAuthModalOpen(true);
@@ -159,6 +195,9 @@ export function AuthProvider({ children }) {
     isLocalAdmin: LOCAL_ADMIN,
     plan: user?.plan || null,
     isPro: user?.plan === 'pro',
+    isLinked: user?.scope === 'linked',
+    linkCode,
+    redeemLink,
     isUpgradeOpen,
     openUpgrade,
     closeUpgrade,

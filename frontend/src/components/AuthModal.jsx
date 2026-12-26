@@ -4,6 +4,8 @@ import {
   discoveredWallets, onWalletsChanged, preferredWallet, startWalletDiscovery, walletErrorMessage, walletOptions,
 } from '../utils/wallet';
 import { playRetroSound } from '../utils/formatters';
+import { isStandalone } from '../utils/pwa';
+import LinkCodeForm from './notifications/LinkCodeForm';
 import { AlertCircle, ArrowUpRight, ChevronRight, ShieldCheck, X } from 'lucide-react';
 
 const isMobile = () => typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent || '');
@@ -36,7 +38,7 @@ function SectionLabel({ children }) {
  * signs a plain-text message: no transaction, no gas, no token approval.
  */
 export default function AuthModal({ onSuccess }) {
-  const { isAuthModalOpen, closeAuthModal, authRedirectTarget, signIn } = useAuth();
+  const { isAuthModalOpen, closeAuthModal, authRedirectTarget, signIn, linkCode } = useAuth();
   const [pending, setPending] = useState(null); // wallet row being signed with
   const [error, setError] = useState('');
   const [, setTick] = useState(0);
@@ -80,6 +82,9 @@ export default function AuthModal({ onSuccess }) {
     mobile,
     url: typeof window !== 'undefined' ? window.location.href : '',
   });
+
+  // Phones rarely have a wallet in the browser: offer the code from the computer first.
+  const codeSignIn = Boolean(linkCode) || ((mobile || isStandalone()) && !detected.length);
 
   const close = () => {
     playRetroSound('blip');
@@ -149,6 +154,10 @@ export default function AuthModal({ onSuccess }) {
           </button>
         </div>
 
+        {!pending && codeSignIn && (
+          <div className="mt-5"><LinkCodeForm initialCode={linkCode || ''} onLinked={() => onSuccess?.(authRedirectTarget)} /></div>
+        )}
+
         {pending ? (
           <div className="mt-6 flex flex-col items-center text-center" role="status" aria-live="polite">
             <div className="relative w-[76px] h-[76px] grid place-items-center">
@@ -199,7 +208,7 @@ export default function AuthModal({ onSuccess }) {
                 <p className="text-[12px] font-semibold text-apple-text">No wallet found in this browser</p>
                 <p className="text-[11px] text-apple-muted mt-0.5 leading-snug">
                   {mobile
-                    ? 'Open Quentra inside your wallet app to sign in, or install one below.'
+                    ? 'To trade from this phone, open Quentra inside your wallet app. Notifications need the code above.'
                     : 'Install a wallet extension below, then reload this page.'}
                 </p>
               </div>

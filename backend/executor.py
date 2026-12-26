@@ -70,6 +70,10 @@ def _algo_name(strategy_id: str, ticket: dict) -> str:
     return str(brand.get("name") or ticket.get("strategy_name") or strategy_id)
 
 
+def _exit_reason(trade: dict) -> str:
+    return trade.get("exit_reason") or trade.get("reason") or "Algo exit"
+
+
 def _event_age_s(event: dict, now: float) -> Optional[float]:
     raw = event.get("event_time")
     if not raw:
@@ -177,7 +181,7 @@ class Executor:
                 if kind == "NEW_SIGNAL":
                     await self._open(net, sub, coin, ticket, key, event)
                 elif kind == "SIGNAL_EXIT":
-                    reason = (event.get("trade") or {}).get("exit_reason") or "Algo exit"
+                    reason = _exit_reason(event.get("trade") or {})
                     await self._close(net, sub, coin, key, 1.0, str(reason).replace("_", " "))
                 elif kind == "PARTIAL_TAKE_PROFIT":
                     await self._close(net, sub, coin, key, _f(event.get("partial_pct")) / 100.0, "Partial take-profit",
@@ -287,7 +291,8 @@ class Executor:
         pos_id = self.store.record_open(addr, net, sid, coin, side=side, size=fill["filled"], entry_px=fill["avg_px"],
                                         engine_entry=engine_entry, open_key=open_key)
         self.store.log(addr, net, "open", f"Opened {side.lower()} {fill['filled']} {coin} @ ${fill['avg_px']:,.2f}",
-                       strategy_id=sid, coin=coin, data={"mid": mid, "leverage": lev, "oid": fill["oid"], "margin": round(margin, 2), **sizing})
+                       strategy_id=sid, coin=coin, data={"mid": mid, "leverage": lev, "oid": fill["oid"], "margin": round(margin, 2),
+                             "side": side, "qty": fill["filled"], "px": fill["avg_px"], **sizing})
         engine_stop = _f(ticket.get("stop_loss"))
         if engine_stop > 0:
             sl_px = fill["avg_px"] * engine_stop / engine_entry
@@ -295,7 +300,7 @@ class Executor:
                 stop = await ex.stop_order(key, coin, not is_long, fill["filled"], sl_px)
                 self.store.update_position(pos_id, sl_oid=stop["oid"], sl_px=stop["trigger_px"])
                 self.store.log(addr, net, "stop", f"Stop-loss set at ${stop['trigger_px']:,.2f}", strategy_id=sid, coin=coin,
-                               data={"oid": stop.get("oid")})
+                               data={"oid": stop.get("oid"), "trigger_px": stop["trigger_px"]})
             except ExchangeError as exc:
                 self.store.log(addr, net, "error", f"Position is open but the exchange stop failed: {exc}", ok=False,
                                strategy_id=sid, coin=coin)
@@ -339,16 +344,18 @@ class Executor:
                            strategy_id=sid, coin=coin, data=fill)
             return
         pnl_pct = ((fill["avg_px"] / pos["entry_px"]) - 1) * (100 if is_long else -100)
+        done = {"oid": fill.get("oid"), "side": pos["side"], "qty": fill["filled"], "px": fill["avg_px"],
+                "pnl_pct": round(pnl_pct, 4), "reason": reason}
         if full:
             await self._cancel_quietly(ex, key, coin, pos.get("sl_oid"))
             self.store.close_position(pos["id"], fill["avg_px"])
             self.store.log(addr, net, "close", f"{reason}: closed {pos['side'].lower()} {fill['filled']} {coin} @ ${fill['avg_px']:,.2f} ({pnl_pct:+.2f}%)",
-                           strategy_id=sid, coin=coin, data={"oid": fill.get("oid")})
+                           strategy_id=sid, coin=coin, data=done)
             return
         remaining = max(pos["size"] - fill["filled"], 0.0)
         self.store.update_position(pos["id"], size=remaining)
         self.store.log(addr, net, "partial", f"{reason}: closed {fill['filled']} {coin} @ ${fill['avg_px']:,.2f} ({pnl_pct:+.2f}%)",
-                       strategy_id=sid, coin=coin, data={"oid": fill.get("oid")})
+                       strategy_id=sid, coin=coin, data=done)
         # resize the protective stop to the remaining size (and tighten it if the engine moved it)
         pos = self.store.open_position(addr, net, sid, coin)
         await self._replace_stop(net, ex, key, pos, coin, new_engine_stop, "Stop resized", force=True)
