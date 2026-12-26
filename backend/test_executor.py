@@ -46,6 +46,13 @@ class FakeExchange:
     async def cancel(self, key, coin, oid):
         self.calls.append(("cancel", coin, oid))
 
+    equity = 2_000.0
+
+    async def available_equity(self, user):
+        if isinstance(self.equity, Exception):
+            raise self.equity
+        return self.equity
+
 
 def iso(ts):
     return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -395,3 +402,117 @@ def test_one_signal_trades_each_network_with_its_own_wallets_and_exchange(tmp_pa
     closed = run(exe.reconcile(lambda sid, coin: ("FLAT", None), min_age_s=0))
     assert closed == 2
     assert store.open_position(M, "mainnet", "pippo-30m-alpha", "BTC") is None
+
+
+
+# ------------------------------------------------------------ % of available equity
+def test_entry_sizes_from_percentage_of_available_equity(env):
+    exe, store, ex = env
+    store.set_algo(ADDR, "testnet", "pippo-30m-alpha", "BTC", enabled=True, alloc_usd=0, leverage=3,
+                   alloc_mode="pct", alloc_pct=25)
+    ex.equity = 2_000.0  # 25% = $500 margin, x3 = $1,500 notional
+    run(exe.handle(entry()))
+    market = [c for c in ex.calls if c[0] == "market"]
+    assert market and market[0][3] == round(500 * 3 / 50_000, 5)
+    opened = next(l for l in store.recent_log(ADDR, "testnet") if l["action"] == "open")
+    assert opened["data"]["margin"] == 500 and opened["data"]["available_equity"] == 2000 and opened["data"]["alloc_pct"] == 25
+
+
+def test_percentage_entry_skips_below_minimum_and_on_equity_read_failure(env):
+    exe, store, ex = env
+    store.set_algo(ADDR, "testnet", "pippo-30m-alpha", "BTC", enabled=True, alloc_usd=0, leverage=1,
+                   alloc_mode="pct", alloc_pct=10)
+    ex.equity = 500.0  # 10% = $50 x1 < $100
+    run(exe.handle(entry()))
+    assert not [c for c in ex.calls if c[0] == "market"]
+    assert "below the $100 minimum" in store.recent_log(ADDR, "testnet")[0]["detail"]
+
+    ex.equity = RuntimeError("timeout")
+    run(exe.handle(entry(entry_time="2027-01-15 11:00:00")))
+    assert not [c for c in ex.calls if c[0] == "market"]
+    assert "could not read your available equity" in store.recent_log(ADDR, "testnet")[0]["detail"]
+
+
+def test_percentage_algo_is_a_subscriber_without_a_usd_budget(tmp_path):
+    store = ExecutionStore(tmp_path / "w.db")
+    store.set_settings(ADDR, "testnet", trading_enabled=True)
+    store.set_algo(ADDR, "testnet", "x", "BTC", enabled=True, alloc_usd=0, leverage=1, alloc_mode="pct", alloc_pct=20)
+    subs = store.subscribers("testnet", "x", "BTC")
+    assert len(subs) == 1 and subs[0]["alloc_mode"] == "pct" and subs[0]["alloc_pct"] == 20
+    # switching back to a fixed budget clears the percentage
+    store.set_algo(ADDR, "testnet", "x", "BTC", enabled=True, alloc_usd=200, leverage=1)
+    row = store.algo_settings(ADDR, "testnet")[0]
+    assert row["alloc_mode"] == "usd" and row["alloc_pct"] == 0 and row["alloc_usd"] == 200
+
+
+def test_old_algo_settings_table_is_migrated(tmp_path):
+    import sqlite3
+    db = tmp_path / "old.db"
+    with sqlite3.connect(db) as c:
+        c.execute("CREATE TABLE algo_settings (address TEXT NOT NULL, network TEXT NOT NULL, strategy_id TEXT NOT NULL, "
+                  "coin TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0, alloc_usd REAL NOT NULL DEFAULT 0, "
+                  "leverage INTEGER NOT NULL DEFAULT 1, updated_at REAL NOT NULL, PRIMARY KEY (address, network, strategy_id, coin))")
+        c.execute("INSERT INTO algo_settings VALUES (?, 'testnet', 'x', 'BTC', 1, 150, 2, 0)", (ADDR,))
+    store = ExecutionStore(db)
+    row = store.algo_settings(ADDR, "testnet")[0]
+    assert row["alloc_mode"] == "usd" and row["alloc_pct"] == 0 and row["alloc_usd"] == 150
+
+
+def test_execution_api_percentage_budget(tmp_path, monkeypatch):
+    import httpx
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    import execution_api
+    import wallet_api
+
+    wallets = WalletStore(db_path=tmp_path / "w.db", key_file=tmp_path / "k.key")
+    wallet_api.configure(wallet_store=wallets, transport=httpx.MockTransport(lambda r: httpx.Response(200, json=[])))
+    store = ExecutionStore(tmp_path / "w.db")
+    ex = FakeExchange()
+    exe = Executor(store, wallets, lambda: "testnet", exchange_factory=lambda net: ex, clock=lambda: NOW)
+    execution_api.configure(store=store, exe=exe)
+    monkeypatch.setattr(execution_api, "algo_catalog", lambda: [
+        {"strategy_id": "a", "coin": "BTC", "name": "Aurelis", "timeframe": "30m", "direction": "LONG", "experimental": False, "engine_status": "FLAT"},
+    ])
+    app = FastAPI()
+    app.include_router(execution_api.router)
+    client = TestClient(app, base_url="https://quentra.test")
+    client.cookies.set("quentra_wallet", wallets.create_session(ADDR))
+
+    ex.equity = 1_234.5
+    assert client.get("/api/wallet/execution/equity").json()["available_equity"] == 1234.5
+    body = {"strategy_id": "a", "coin": "BTC", "enabled": True, "leverage": 1, "alloc_mode": "pct"}
+    assert client.put("/api/wallet/execution/algos", json={**body, "alloc_pct": 0.5}).status_code == 422
+    assert client.put("/api/wallet/execution/algos", json={**body, "alloc_pct": 101}).status_code == 422
+    r = client.put("/api/wallet/execution/algos", json={**body, "alloc_pct": 5})  # $61.73 < $100
+    assert r.status_code == 422 and "at least $100" in r.json()["detail"]
+    snap = client.put("/api/wallet/execution/algos", json={**body, "alloc_pct": 25, "leverage": 2}).json()
+    algo = snap["algos"][0]
+    assert algo["enabled"] and algo["alloc_mode"] == "pct" and algo["alloc_pct"] == 25 and algo["alloc_usd"] == 0
+    assert "25% of available equity × 2" in snap["log"][0]["detail"]
+
+    ex.equity = RuntimeError("down")
+    assert client.get("/api/wallet/execution/equity").status_code == 502
+    assert client.put("/api/wallet/execution/algos", json={**body, "alloc_pct": 25}).status_code == 502
+    execution_api.configure()
+
+
+def test_available_equity_reads_perps_or_unified_spot_usdc():
+    import json as _json
+    import httpx
+    from hl_exchange import HyperliquidExchange
+
+    def make(perp_value, withdrawable, spot):
+        def handler(request):
+            body = _json.loads(request.content)
+            if body["type"] == "clearinghouseState":
+                return httpx.Response(200, json={"marginSummary": {"accountValue": str(perp_value)}, "withdrawable": str(withdrawable)})
+            return httpx.Response(200, json={"balances": spot})
+        return HyperliquidExchange("testnet", transport=httpx.MockTransport(handler))
+
+    # standard account: free perps margin
+    assert run(make(1500, 900.5, []).available_equity(ADDR)) == 900.5
+    # unified account: perps equity reads 0, USDC lives in spot (minus what is on hold)
+    spot = [{"coin": "HYPE", "total": "3", "hold": "0"}, {"coin": "USDC", "total": "2500", "hold": "400"}]
+    assert run(make(0, 0, spot).available_equity(ADDR)) == 2100
+    assert run(make(0, 0, []).available_equity(ADDR)) == 0

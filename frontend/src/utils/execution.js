@@ -18,13 +18,43 @@ export function coinConflict(algos = [], coin, strategyId, direction) {
 }
 
 /** Enabled algos in the shape the allocation donut expects (share of total budget). */
-export function allocationRows(algos = []) {
-  const on = algos.filter((a) => a.enabled && a.alloc_usd > 0);
-  const total = on.reduce((s, a) => s + a.alloc_usd, 0);
+export function allocationRows(algos = [], availableEquity = null) {
+  const on = algos.filter((a) => a.enabled && algoBudgetWeight(a, availableEquity) > 0);
+  const total = on.reduce((s, a) => s + algoBudgetWeight(a, availableEquity), 0);
   return on.map((a, i) => ({
     id: `${a.strategy_id}:${a.coin}`, name: a.name, asset: a.coin, color: PALETTE[i % PALETTE.length],
-    alloc_pct: total ? Math.round((a.alloc_usd / total) * 100) : 0, enabled: true,
+    alloc_pct: total ? Math.round((algoBudgetWeight(a, availableEquity) / total) * 100) : 0, enabled: true,
   }));
+}
+
+export const isPctAlgo = (a) => a?.alloc_mode === 'pct';
+
+/** Margin per entry in USDC: fixed budget, or % of the available equity (null when the equity is unknown). */
+export function algoMargin(a, availableEquity = null) {
+  if (!isPctAlgo(a)) return Number(a?.alloc_usd) || 0;
+  const eq = Number(availableEquity);
+  return availableEquity !== null && Number.isFinite(eq) ? (eq * (Number(a.alloc_pct) || 0)) / 100 : null;
+}
+
+/** Weight for the allocation chart: USDC margin, or the % itself when the equity is unknown. */
+function algoBudgetWeight(a, availableEquity) {
+  const m = algoMargin(a, availableEquity);
+  return m === null ? Number(a.alloc_pct) || 0 : m;
+}
+
+/** "$100 × 2" or "25% equity × 2". */
+export function budgetLabel(a) {
+  const lev = `× ${a?.leverage || 1}`;
+  if (isPctAlgo(a)) return `${Number(a.alloc_pct) || 0}% equity ${lev}`;
+  const v = Number(a?.alloc_usd) || 0;
+  return `$${v.toLocaleString('en-US', { maximumFractionDigits: 0 })} ${lev}`;
+}
+
+/** Sum of the % budgets of the other enabled %-of-equity algos (for the "shared equity" hint). */
+export function otherPctCommitted(algos = [], self = null) {
+  return algos
+    .filter((a) => a.enabled && isPctAlgo(a) && !(self && a.strategy_id === self.strategy_id && a.coin === self.coin))
+    .reduce((s, a) => s + (Number(a.alloc_pct) || 0), 0);
 }
 
 /** Status pill for an algo row. */
@@ -38,8 +68,27 @@ export function algoStatus(a, tradingOn) {
 export const LOG_TONE = { open: '--apple-green', close: '--apple-blue', partial: '--apple-cyan', stop: '--apple-purple', settings: '--apple-muted', manual: '--apple-orange' };
 export const logTone = (row) => (row.ok ? LOG_TONE[row.action] || '--apple-muted' : '--apple-red');
 
-/** Validate a budget/leverage edit; returns an error string or null. */
-export function validateAlgoEdit({ alloc_usd: alloc, leverage }, maxLeverage = 10, minPosition = 100) {
+/**
+ * Validate a budget/leverage edit; returns an error string or null.
+ * Fixed mode: { alloc_usd, leverage }. Percent mode: { alloc_mode: 'pct', alloc_pct, leverage }, checked
+ * against the available equity when it is known (the server re-checks it on save).
+ */
+export function validateAlgoEdit(edit, maxLeverage = 10, minPosition = 100, availableEquity = null) {
+  const { alloc_usd: alloc, leverage } = edit;
+  if (edit.alloc_mode === 'pct') {
+    const pct = edit.alloc_pct;
+    if (!Number.isFinite(pct) || pct < 1) return 'Use at least 1% of your available equity';
+    if (pct > 100) return 'Cannot use more than 100% of your available equity';
+    if (!Number.isInteger(leverage) || leverage < 1 || leverage > maxLeverage) return `Leverage must be 1–${maxLeverage}×`;
+    if (availableEquity !== null && Number.isFinite(availableEquity)) {
+      const position = (availableEquity * pct / 100) * leverage;
+      if (position < minPosition) {
+        return `${pct}% of $${availableEquity.toLocaleString('en-US', { maximumFractionDigits: 2 })} × ${leverage} is $${position.toFixed(2)}; `
+          + `position size must be at least $${minPosition}. Raise the % or the leverage.`;
+      }
+    }
+    return null;
+  }
   if (!Number.isFinite(alloc) || alloc < 10) return 'Budget must be at least $10';
   if (alloc > 1_000_000) return 'Budget is too large';
   if (!Number.isInteger(leverage) || leverage < 1 || leverage > maxLeverage) return `Leverage must be 1–${maxLeverage}×`;

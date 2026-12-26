@@ -51,6 +51,7 @@ export const fetchLivePortfolio = (month) => call(`/portfolio?period=month${mont
 export const fetchExecution = () => call('/execution');
 export const saveExecutionSettings = (body) => call('/execution', { method: 'PUT', body });
 export const saveAlgo = (body) => call('/execution/algos', { method: 'PUT', body });
+export const fetchAvailableEquity = () => call('/execution/equity');
 export const closeAllPositions = () => call('/execution/close-all', { method: 'POST' });
 
 // Positions panel (any position on the account, manual or algo)

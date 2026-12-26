@@ -240,16 +240,35 @@ class Executor:
             self.store.log(addr, net, "skip", detail, ok=False, strategy_id=sid, coin=coin)
             return
         lev = max(1, min(int(sub["leverage"]), MAX_LEVERAGE))
-        if float(sub["alloc_usd"]) * lev < MIN_POSITION_USD:
-            self.store.log(addr, net, "skip", f"Entry skipped: position size must be at least ${MIN_POSITION_USD:,.0f} (budget × leverage)",
-                           ok=False, strategy_id=sid, coin=coin)
-            return
+        sizing = {}
+        if sub.get("alloc_mode") == "pct":
+            # Margin = a share of the equity free right now, read at every entry.
+            pct = max(0.0, min(float(sub.get("alloc_pct") or 0), 100.0))
+            try:
+                available = await ex.available_equity(addr)
+            except Exception as exc:  # noqa: BLE001 - any read failure must skip, never guess a size
+                self.store.log(addr, net, "error", f"Entry skipped: could not read your available equity ({exc})", ok=False,
+                               strategy_id=sid, coin=coin)
+                return
+            margin = available * pct / 100.0
+            sizing = {"alloc_mode": "pct", "alloc_pct": pct, "available_equity": round(available, 2), "margin": round(margin, 2)}
+            if margin * lev < MIN_POSITION_USD:
+                self.store.log(addr, net, "skip",
+                               f"Entry skipped: {pct:g}% of ${available:,.2f} available equity × {lev} = ${margin * lev:,.2f}, "
+                               f"below the ${MIN_POSITION_USD:,.0f} minimum position", ok=False, strategy_id=sid, coin=coin, data=sizing)
+                return
+        else:
+            margin = float(sub["alloc_usd"])
+            if margin * lev < MIN_POSITION_USD:
+                self.store.log(addr, net, "skip", f"Entry skipped: position size must be at least ${MIN_POSITION_USD:,.0f} (budget × leverage)",
+                               ok=False, strategy_id=sid, coin=coin)
+                return
         try:
             await ex.update_leverage(key, coin, lev, is_cross=False)
         except ExchangeError:
             await ex.update_leverage(key, coin, lev, is_cross=True)
         mid = await ex.mid(coin)
-        size = float(sub["alloc_usd"]) * lev / mid
+        size = margin * lev / mid
         is_long = side == "LONG"
         slip = int(sub.get("max_slippage_bps") or 100) / 10_000
         fill = await ex.market_order(key, coin, is_long, size, slippage=slip, mid=mid)
@@ -260,7 +279,7 @@ class Executor:
         pos_id = self.store.record_open(addr, net, sid, coin, side=side, size=fill["filled"], entry_px=fill["avg_px"],
                                         engine_entry=engine_entry, open_key=open_key)
         self.store.log(addr, net, "open", f"Opened {side.lower()} {fill['filled']} {coin} @ ${fill['avg_px']:,.2f}",
-                       strategy_id=sid, coin=coin, data={"mid": mid, "leverage": lev, "oid": fill["oid"]})
+                       strategy_id=sid, coin=coin, data={"mid": mid, "leverage": lev, "oid": fill["oid"], "margin": round(margin, 2), **sizing})
         engine_stop = _f(ticket.get("stop_loss"))
         if engine_stop > 0:
             sl_px = fill["avg_px"] * engine_stop / engine_entry

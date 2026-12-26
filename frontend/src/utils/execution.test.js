@@ -82,3 +82,27 @@ test('a running engine trade without a position is flagged', () => {
   assert.equal(missedRunningTrade({ ...kairon, engine_status: 'FLAT' }), false);
 });
 
+
+test('percent-of-equity budgets: validation, labels, margin and allocation weights', async () => {
+  const { budgetLabel, algoMargin, otherPctCommitted, isPctAlgo } = await import('./execution.js');
+  const pct = (p, lev = 1) => ({ alloc_mode: 'pct', alloc_pct: p, leverage: lev });
+  assert.match(validateAlgoEdit(pct(0.5)), /at least 1%/);
+  assert.match(validateAlgoEdit(pct(120)), /more than 100%/);
+  assert.match(validateAlgoEdit(pct(10, 11)), /Leverage/);
+  assert.equal(validateAlgoEdit(pct(10)), null); // equity unknown: the server checks on save
+  assert.match(validateAlgoEdit(pct(5), 10, 100, 1000), /\$50\.00; position size must be at least \$100/);
+  assert.equal(validateAlgoEdit(pct(5, 2), 10, 100, 1000), null);
+
+  const a = { strategy_id: 'k', coin: 'BTC', name: 'Kairon', enabled: true, alloc_mode: 'pct', alloc_pct: 25, alloc_usd: 0, leverage: 2 };
+  const b = { strategy_id: 'n', coin: 'BTC', name: 'Novera', enabled: true, alloc_usd: 500, leverage: 1 };
+  assert.ok(isPctAlgo(a) && !isPctAlgo(b));
+  assert.equal(budgetLabel(a), '25% equity × 2');
+  assert.equal(budgetLabel(b), '$500 × 1');
+  assert.equal(algoMargin(a, 2000), 500);
+  assert.equal(algoMargin(a, null), null);
+  assert.equal(algoMargin(b, null), 500);
+  assert.equal(otherPctCommitted([a, { ...a, strategy_id: 'z', alloc_pct: 40 }], a), 40);
+  // allocation: with the equity known both algos weigh $500; without it, % algos still show up
+  assert.deepEqual(allocationRows([a, b], 2000).map((r) => r.alloc_pct), [50, 50]);
+  assert.equal(allocationRows([a]).length, 1);
+});

@@ -1,7 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { fetchExecution, saveExecutionSettings, saveAlgo, closeAllPositions } from '../../utils/walletApi';
-import { AlertTriangle, Check, ChevronDown, Clock, Info, X } from 'lucide-react';
-import { algosForCoin, algoStatus, algoReadiness, automationAlert, coinConflict, logTone, missedRunningTrade, validateAlgoEdit } from '../../utils/execution';
+import { fetchExecution, saveExecutionSettings, saveAlgo, closeAllPositions, fetchAvailableEquity } from '../../utils/walletApi';
+import { AlertTriangle, Check, ChevronDown, Clock, Info, RefreshCw, X } from 'lucide-react';
+import { algosForCoin, algoStatus, algoReadiness, automationAlert, coinConflict, logTone, missedRunningTrade, validateAlgoEdit, isPctAlgo, otherPctCommitted, budgetLabel } from '../../utils/execution';
 import { formatTradeTimeWib } from '../../utils/chartTime';
 import { fmtUsd } from '../../utils/portfolio';
 import { Card, Pill, SideTag, Toggle, Segmented, tint, timeAgo } from './ui';
@@ -82,35 +82,133 @@ function rowStatus(a, tradingOn, readiness) {
   return { label: 'Not ready', tone: 'red' };
 }
 
-function AlgoEditor({ algo, maxLeverage, minPosition, onSave, onCancel, busy }) {
+const PCT_PRESETS = [10, 25, 50, 100];
+
+function AlgoEditor({ algo, algos, maxLeverage, minPosition, onSave, onCancel, busy }) {
+  const [mode, setMode] = useState(isPctAlgo(algo) ? 'pct' : 'usd');
   const [alloc, setAlloc] = useState(algo.alloc_usd || minPosition);
+  const [pct, setPct] = useState(isPctAlgo(algo) ? algo.alloc_pct : 25);
   const [lev, setLev] = useState(algo.leverage || 1);
-  const err = validateAlgoEdit({ alloc_usd: Number(alloc), leverage: lev }, maxLeverage, minPosition);
+  const [equity, setEquity] = useState({ state: 'idle', value: null });
+
+  const loadEquity = useCallback(() => {
+    setEquity((e) => ({ ...e, state: 'loading' }));
+    fetchAvailableEquity()
+      .then((d) => setEquity({ state: 'ok', value: Number(d.available_equity) }))
+      .catch((e) => setEquity({ state: 'error', value: null, message: e.message }));
+  }, []);
+  useEffect(() => { if (mode === 'pct' && equity.state === 'idle') loadEquity(); }, [mode, equity.state, loadEquity]);
+
+  const pctNum = Number(pct);
+  const edit = mode === 'pct'
+    ? { alloc_mode: 'pct', alloc_pct: pctNum, leverage: lev }
+    : { alloc_usd: Number(alloc), leverage: lev };
+  const err = validateAlgoEdit(edit, maxLeverage, minPosition, mode === 'pct' && equity.state === 'ok' ? equity.value : null);
+  const margin = mode === 'pct'
+    ? (equity.state === 'ok' ? (equity.value * (pctNum || 0)) / 100 : null)
+    : Number(alloc || 0);
+  const shared = mode === 'pct' ? otherPctCommitted(algos, algo) : 0;
+
   return (
     <div className="mt-2.5 rounded-2xl p-3 space-y-3" style={{ background: tint('--apple-blue', 6) }}>
-      <label className="block">
-        <span className="text-[11px] text-apple-muted">Budget (margin per trade, USDC)</span>
-        <div className="mt-1 flex items-center rounded-xl bg-white dark:bg-white/10 px-3 focus-within:ring-2 focus-within:ring-apple-blue">
-          <span className="text-apple-dim text-sm">$</span>
-          <input type="number" inputMode="decimal" min={10} step={10} value={alloc} onChange={(e) => setAlloc(e.target.value)}
-            className="w-full bg-transparent py-2 pl-1 text-sm font-mono text-apple-text outline-none" aria-label="Budget in USDC" />
+      <div>
+        <span className="text-[11px] text-apple-muted">Budget per trade</span>
+        <div className="mt-1">
+          <Segmented size="sm" label="Budget type" value={mode} onChange={setMode}
+            options={[{ value: 'usd', label: 'Fixed USDC' }, { value: 'pct', label: '% of equity' }]} />
         </div>
-      </label>
+      </div>
+
+      {mode === 'usd' ? (
+        <label className="block">
+          <span className="text-[11px] text-apple-muted">Margin per trade (USDC)</span>
+          <div className="mt-1 flex items-center rounded-xl bg-white dark:bg-white/10 px-3 focus-within:ring-2 focus-within:ring-apple-blue">
+            <span className="text-apple-dim text-sm">$</span>
+            <input type="number" inputMode="decimal" min={10} step={10} value={alloc} onChange={(e) => setAlloc(e.target.value)}
+              className="w-full bg-transparent py-2 pl-1 text-sm font-mono text-apple-text outline-none" aria-label="Budget in USDC" />
+          </div>
+        </label>
+      ) : (
+        <div className="space-y-2">
+          <label className="block">
+            <span className="text-[11px] text-apple-muted">Share of available equity per trade</span>
+            <div className="mt-1 flex items-center gap-2">
+              <div className="flex w-28 items-center rounded-xl bg-white dark:bg-white/10 px-3 focus-within:ring-2 focus-within:ring-apple-blue">
+                <input type="number" inputMode="decimal" min={1} max={100} step={1} value={pct} onChange={(e) => setPct(e.target.value)}
+                  className="w-full bg-transparent py-2 text-sm font-mono text-apple-text outline-none" aria-label="Percent of available equity" />
+                <span className="text-apple-dim text-sm">%</span>
+              </div>
+              <div className="flex flex-wrap gap-1" role="group" aria-label="Quick percent">
+                {PCT_PRESETS.map((v) => (
+                  <button key={v} type="button" onClick={() => setPct(v)} aria-pressed={pctNum === v}
+                    className={`rounded-full px-2.5 min-h-[28px] text-[11px] font-semibold font-mono cursor-pointer transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-apple-blue ${
+                      pctNum === v ? 'bg-apple-blue text-white' : 'bg-white/70 dark:bg-white/10 text-apple-muted hover:text-apple-text'}`}>
+                    {v}%
+                  </button>
+                ))}
+              </div>
+            </div>
+          </label>
+          <input type="range" min={1} max={100} step={1} value={Number.isFinite(pctNum) ? Math.min(100, Math.max(1, pctNum)) : 1}
+            onChange={(e) => setPct(Number(e.target.value))} aria-label="Percent of available equity slider"
+            className="w-full accent-[var(--apple-blue)] cursor-pointer" />
+          <div className="flex items-center justify-between gap-2 rounded-xl bg-white/70 dark:bg-white/[0.06] px-3 py-2 text-[11px]">
+            <span className="text-apple-muted">Available equity now</span>
+            {equity.state === 'loading' || equity.state === 'idle' ? (
+              <span className="h-3 w-16 rounded bg-black/[0.08] dark:bg-white/[0.12] animate-pulse" aria-label="Loading balance" />
+            ) : equity.state === 'error' ? (
+              <button type="button" onClick={loadEquity} className="font-semibold text-apple-blue cursor-pointer">Couldn&apos;t load · Retry</button>
+            ) : (
+              <span className="flex items-center gap-2">
+                <b className="font-mono text-apple-text">{fmtUsd(equity.value)}</b>
+                <button type="button" onClick={loadEquity} className="text-apple-blue cursor-pointer" aria-label="Refresh available equity">
+                  <RefreshCw className="w-3 h-3" aria-hidden="true" />
+                </button>
+              </span>
+            )}
+          </div>
+        </div>
+      )}
+
       <div>
         <span className="text-[11px] text-apple-muted">Leverage</span>
         <div className="mt-1"><Segmented size="sm" label="Leverage" value={lev} onChange={setLev}
           options={LEVERAGES.filter((l) => l <= maxLeverage).map((l) => ({ value: l, label: `${l}×` }))} /></div>
       </div>
+
+      {mode === 'pct' ? (
+        <div className="grid grid-cols-2 gap-2">
+          <div className="rounded-xl bg-white/70 dark:bg-white/[0.06] px-3 py-2">
+            <div className="text-[10px] uppercase tracking-wider text-apple-dim">Margin</div>
+            <div className="font-mono text-sm font-semibold text-apple-text">{margin === null ? '—' : fmtUsd(margin, { digits: 0 })}</div>
+          </div>
+          <div className="rounded-xl bg-white/70 dark:bg-white/[0.06] px-3 py-2">
+            <div className="text-[10px] uppercase tracking-wider text-apple-dim">Position size</div>
+            <div className="font-mono text-sm font-semibold text-apple-text">{margin === null ? '—' : fmtUsd(margin * lev, { digits: 0 })}</div>
+          </div>
+        </div>
+      ) : null}
+
       <p className="text-[11px] text-apple-dim">
-        Position size ≈ <b className="font-mono text-apple-text">{fmtUsd(Number(alloc || 0) * lev, { digits: 0 })}</b> notional per entry.
-        Minimum {fmtUsd(minPosition, { digits: 0 })}, so partial take-profits stay above Hyperliquid's $10 order minimum.
-        The exchange stop-loss uses the algo's own stop percentage.
+        {mode === 'pct' ? (
+          <>
+            Sized at every entry from the equity free at that moment, so it grows and shrinks with your account.
+            {shared > 0 ? ` Your other %-sized algos use ${shared}%; each takes its share of what is still free when it enters.` : ''}
+            {' '}Minimum {fmtUsd(minPosition, { digits: 0 })} position; below that the entry is skipped and logged.
+          </>
+        ) : (
+          <>
+            Position size ≈ <b className="font-mono text-apple-text">{fmtUsd(Number(alloc || 0) * lev, { digits: 0 })}</b> notional per entry.
+            Minimum {fmtUsd(minPosition, { digits: 0 })}, so partial take-profits stay above Hyperliquid&apos;s $10 order minimum.
+          </>
+        )}
+        {' '}The exchange stop-loss uses the algo&apos;s own stop percentage.
       </p>
       {err && <p className="text-[11px] text-apple-red">{err}</p>}
       <div className="flex gap-2">
-        <button type="button" disabled={Boolean(err) || busy} onClick={() => onSave(Number(alloc), lev)}
+        <button type="button" disabled={Boolean(err) || busy} onClick={() => onSave(edit)}
           className="rounded-full px-4 min-h-[34px] text-[12px] font-semibold text-white disabled:opacity-50 cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-apple-blue"
-          style={{ background: 'var(--apple-blue)' }}>{busy ? 'Saving…' : 'Enable algo'}</button>
+          style={{ background: 'var(--apple-blue)' }}>{busy ? 'Saving…' : algo.enabled ? 'Save' : 'Enable algo'}</button>
         <button type="button" onClick={onCancel} className="rounded-full px-4 min-h-[34px] text-[12px] font-semibold text-apple-text cursor-pointer"
           style={{ background: tint('--apple-muted', 12) }}>Cancel</button>
       </div>
@@ -163,7 +261,8 @@ export default function LiveAutomationCard({ network, onAlgos, refreshKey = 0 })
   const toggleAlgo = (a, on) => {
     if (on) { setEditing(`${a.strategy_id}:${a.coin}`); return; }
     if (a.position && !window.confirm(`${a.name} has an open position. Disabling stops new orders; the open position keeps its exchange stop-loss and is not closed. Continue?`)) return;
-    run(`algo:${a.strategy_id}`, () => saveAlgo({ strategy_id: a.strategy_id, coin: a.coin, enabled: false, alloc_usd: a.alloc_usd, leverage: a.leverage }));
+    run(`algo:${a.strategy_id}`, () => saveAlgo({ strategy_id: a.strategy_id, coin: a.coin, enabled: false, alloc_usd: a.alloc_usd, leverage: a.leverage,
+      alloc_mode: a.alloc_mode || 'usd', alloc_pct: a.alloc_pct || 0 }));
   };
 
   return (
@@ -230,7 +329,7 @@ export default function LiveAutomationCard({ network, onAlgos, refreshKey = 0 })
                         </Pill>
                       </button>
                     ) : <Pill tone={st.tone}>{st.label}</Pill>}
-                    {a.enabled && <span className="text-[11px] text-apple-dim font-mono">{fmtUsd(a.alloc_usd, { digits: 0 })} × {a.leverage}</span>}
+                    {a.enabled && <span className="text-[11px] text-apple-dim font-mono">{budgetLabel(a)}</span>}
                     {a.position?.sl_px && <span className="text-[11px] text-apple-dim font-mono">SL {fmtUsd(a.position.sl_px)}</span>}
                     {clash && <span className="text-[11px] text-apple-dim">{clash.name} runs {a.coin} {a.direction === 'SHORT' ? 'short' : 'long'}</span>}
                   </div>
@@ -253,9 +352,10 @@ export default function LiveAutomationCard({ network, onAlgos, refreshKey = 0 })
               )}
               {open && <ReadinessChecklist readiness={readiness} />}
               {editing === id && (
-                <AlgoEditor algo={a} maxLeverage={snap.max_leverage} minPosition={snap.min_position_usd || 100} busy={busy === `algo:${a.strategy_id}`} onCancel={() => setEditing(null)}
-                  onSave={async (alloc, lev) => {
-                    const ok = await run(`algo:${a.strategy_id}`, () => saveAlgo({ strategy_id: a.strategy_id, coin: a.coin, enabled: true, alloc_usd: alloc, leverage: lev }));
+                <AlgoEditor algo={a} algos={snap.algos} maxLeverage={snap.max_leverage} minPosition={snap.min_position_usd || 100} busy={busy === `algo:${a.strategy_id}`} onCancel={() => setEditing(null)}
+                  onSave={async (edit) => {
+                    const ok = await run(`algo:${a.strategy_id}`, () => saveAlgo({ strategy_id: a.strategy_id, coin: a.coin, enabled: true,
+                      alloc_mode: edit.alloc_mode || 'usd', alloc_usd: edit.alloc_usd || 0, alloc_pct: edit.alloc_pct || 0, leverage: edit.leverage }));
                     if (ok) setEditing(null);
                   }} />
               )}

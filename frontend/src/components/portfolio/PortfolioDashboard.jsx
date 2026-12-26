@@ -136,7 +136,10 @@ export default function PortfolioDashboard() {
 
   const [demoAutomation, setDemoAutomation] = useState(demo.automation);
   const [liveAlgos, setLiveAlgos] = useState([]);
-  const automation = isDemo ? demoAutomation : allocationRows(liveAlgos);
+  // Free USDC (perps withdrawable, or spot USDC on unified accounts) sizes %-of-equity algos in the allocation chart.
+  const freeEquity = isDemo || !data.account ? null
+    : (data.account.perp_equity > 0 ? data.account.withdrawable : data.account.spot_usdc) ?? null;
+  const automation = isDemo ? demoAutomation : allocationRows(liveAlgos, freeEquity);
   const onToggle = isDemo ? (id, enabled) => setDemoAutomation((rows) => rows.map((r) => (r.id === id ? { ...r, enabled } : r))) : undefined;
 
   const ranges = useMemo(() => (isDemo

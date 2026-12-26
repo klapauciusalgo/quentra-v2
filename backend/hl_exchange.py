@@ -196,6 +196,19 @@ class HyperliquidExchange:
                 return float(p.get("szi") or 0)
         return 0.0
 
+    async def available_equity(self, user: str) -> float:
+        """USDC free to open new positions: the perps account's withdrawable margin, or, for
+        unified accounts whose USDC sits in spot (perps equity reads 0), spot USDC minus holds."""
+        state = await self.info({"type": "clearinghouseState", "user": user}) or {}
+        perp_equity = float(((state.get("marginSummary") or {}).get("accountValue")) or 0)
+        if perp_equity > 0:
+            return max(0.0, float(state.get("withdrawable") or 0))
+        spot = await self.info({"type": "spotClearinghouseState", "user": user}) or {}
+        for b in spot.get("balances", []):
+            if b.get("coin") == "USDC":
+                return max(0.0, float(b.get("total") or 0) - float(b.get("hold") or 0))
+        return 0.0
+
     async def open_orders(self, user: str) -> list:
         return await self.info({"type": "frontendOpenOrders", "user": user})
 

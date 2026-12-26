@@ -1,3 +1,4 @@
-# Daily altseason dashboard refresh, 00:20 UTC (after the daily candle close). Install with `crontab -e` as the service user.
+# Daily altseason dashboard refresh at 00:20 UTC (after the Binance daily candle close). Install with `crontab -e` as the service user.
+# Cron uses the server's local timezone: shift the hour so it fires at 00:20 UTC (this server is UTC+8, so 08:20).
 # First run on a new server: python3 backend/altseason/refresh.py --bootstrap   (full download, ~1-2 h)
-20 0 * * * cd /home/ubuntu/quentra/Quentra/backend && /usr/bin/python3 altseason/refresh.py >> runtime/altseason_refresh.log 2>&1
+20 8 * * * cd /home/ubuntu/quentra/Quentra/backend && /usr/bin/python3 altseason/refresh.py >> runtime/altseason_refresh.log 2>&1

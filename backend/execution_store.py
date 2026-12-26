@@ -74,6 +74,12 @@ class ExecutionStore:
         self._lock = threading.Lock()
         with self._conn() as c:
             c.executescript(SCHEMA)
+            cols = {r["name"] for r in c.execute("PRAGMA table_info(algo_settings)")}
+            # Sizing mode: 'usd' = fixed margin (alloc_usd); 'pct' = alloc_pct % of available equity at entry.
+            if "alloc_mode" not in cols:
+                c.execute("ALTER TABLE algo_settings ADD COLUMN alloc_mode TEXT NOT NULL DEFAULT 'usd'")
+            if "alloc_pct" not in cols:
+                c.execute("ALTER TABLE algo_settings ADD COLUMN alloc_pct REAL NOT NULL DEFAULT 0")
 
     def _conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self._db_path, timeout=10)
@@ -106,11 +112,16 @@ class ExecutionStore:
             rows = c.execute("SELECT * FROM algo_settings WHERE address = ? AND network = ?", (address, network)).fetchall()
         return [dict(r, enabled=bool(r["enabled"])) for r in rows]
 
-    def set_algo(self, address: str, network: str, strategy_id: str, coin: str, *, enabled: bool, alloc_usd: float, leverage: int) -> None:
+    def set_algo(self, address: str, network: str, strategy_id: str, coin: str, *, enabled: bool, alloc_usd: float, leverage: int,
+                 alloc_mode: str = "usd", alloc_pct: float = 0.0) -> None:
+        mode = "pct" if alloc_mode == "pct" else "usd"
         with self._lock, self._conn() as c:
-            c.execute("INSERT INTO algo_settings VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(address, network, strategy_id, coin) "
-                      "DO UPDATE SET enabled = excluded.enabled, alloc_usd = excluded.alloc_usd, leverage = excluded.leverage, updated_at = excluded.updated_at",
-                      (address, network, strategy_id, coin, int(enabled), float(alloc_usd), int(leverage), time.time()))
+            c.execute("INSERT INTO algo_settings (address, network, strategy_id, coin, enabled, alloc_usd, leverage, updated_at, "
+                      "alloc_mode, alloc_pct) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(address, network, strategy_id, coin) "
+                      "DO UPDATE SET enabled = excluded.enabled, alloc_usd = excluded.alloc_usd, leverage = excluded.leverage, "
+                      "updated_at = excluded.updated_at, alloc_mode = excluded.alloc_mode, alloc_pct = excluded.alloc_pct",
+                      (address, network, strategy_id, coin, int(enabled), float(alloc_usd), int(leverage), time.time(),
+                       mode, float(alloc_pct) if mode == "pct" else 0.0))
 
     def subscribers(self, network: str, strategy_id: str, coin: str) -> list[dict]:
         """Wallets with trading on and this algo enabled."""
@@ -118,7 +129,7 @@ class ExecutionStore:
             rows = c.execute(
                 "SELECT a.* , s.max_slippage_bps FROM algo_settings a JOIN exec_settings s "
                 "ON s.address = a.address AND s.network = a.network "
-                "WHERE a.network = ? AND a.strategy_id = ? AND a.coin = ? AND a.enabled = 1 AND s.trading_enabled = 1 AND a.alloc_usd > 0",
+                "WHERE a.network = ? AND a.strategy_id = ? AND a.coin = ? AND a.enabled = 1 AND s.trading_enabled = 1 AND (a.alloc_usd > 0 OR (a.alloc_mode = 'pct' AND a.alloc_pct > 0))",
                 (network, strategy_id, coin)).fetchall()
         return [dict(r) for r in rows]
 
@@ -127,7 +138,7 @@ class ExecutionStore:
         with self._conn() as c:
             rows = c.execute(
                 "SELECT a.* FROM algo_settings a LEFT JOIN exec_settings s ON s.address = a.address AND s.network = a.network "
-                "WHERE a.network = ? AND a.strategy_id = ? AND a.coin = ? AND a.enabled = 1 AND a.alloc_usd > 0 "
+                "WHERE a.network = ? AND a.strategy_id = ? AND a.coin = ? AND a.enabled = 1 AND (a.alloc_usd > 0 OR (a.alloc_mode = 'pct' AND a.alloc_pct > 0)) "
                 "AND COALESCE(s.trading_enabled, 0) = 0",
                 (network, strategy_id, coin)).fetchall()
         return [dict(r) for r in rows]
