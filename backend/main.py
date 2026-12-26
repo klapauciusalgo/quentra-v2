@@ -30,6 +30,7 @@ from pixel_floor import floor_engine
 from catalog_storage import effective_catalog_path
 from strategy_branding import apply_catalog_branding, apply_strategy_branding
 import candle_store
+import security
 from trade_excursion import strategy_excursions
 from entitlements import (
     has_pro_access,
@@ -495,7 +496,11 @@ async def lifespan(app: FastAPI):
     reconcile_task.cancel()
     await asyncio.gather(ticker_task, kline_task, return_exceptions=True)
 
-app = FastAPI(title="Quentra API", version="1.0.0", lifespan=lifespan)
+# The interactive docs load scripts from a CDN on the origin that holds wallet
+# sessions, so they are off unless the operator asks for them.
+_docs = security.api_docs_enabled()
+app = FastAPI(title="Quentra API", version="1.0.0", lifespan=lifespan, docs_url="/docs" if _docs else None,
+              redoc_url="/redoc" if _docs else None, openapi_url="/openapi.json" if _docs else None)
 # Strategy catalogs carry full trade logs (~2 MB JSON); gzip cuts them ~10x.
 from fastapi.middleware.gzip import GZipMiddleware
 app.add_middleware(GZipMiddleware, minimum_size=1024)
@@ -508,7 +513,7 @@ async def security_headers(request: Request, call_next):
     response = await call_next(request)
     h = response.headers
     h.setdefault("X-Frame-Options", "DENY")
-    h.setdefault("Content-Security-Policy", "frame-ancestors 'none'; base-uri 'self'; object-src 'none'")
+    h.setdefault("Content-Security-Policy", security.BASE_CSP)
     h.setdefault("X-Content-Type-Options", "nosniff")
     h.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     h.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
@@ -534,14 +539,19 @@ app.include_router(order_router)
 from altseason_api import router as altseason_router
 app.include_router(altseason_router)
 
-# Enable CORS for frontend Vite development & production
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# The frontend is served from this origin, so no other site needs the API. Extra
+# origins can be listed in QUENTRA_CORS_ORIGINS; they never get cookies.
+if security.cors_origins():
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=security.cors_origins(),
+        allow_credentials=False,
+        allow_methods=["GET"],
+        allow_headers=["Content-Type"],
+    )
+
+# Added last so it runs first: rate limits and the body cap apply before any work.
+app.add_middleware(security.RequestGuard)
 
 # -----------------------------------------------------------------------------
 # REST Endpoints
@@ -969,6 +979,26 @@ async def request_has_authenticated_user(request: Request) -> bool:
     return await request_verified_user(request) is not None
 
 
+async def request_is_admin(request: Request) -> bool:
+    """Operator of this server: a wallet listed in QUENTRA_ADMIN_WALLETS. Being
+    signed in, or on the Pro plan, is not enough."""
+    user = await request_verified_user(request)
+    if user is None:
+        return False
+    return LOCAL_ADMIN_MODE or str(user.get("address") or "").lower() in security.admin_wallets()
+
+
+async def require_admin(request: Request) -> None:
+    """Gate for actions that change state shared by every user. Closing a signal
+    also closes the Hyperliquid positions of everyone automating that algo."""
+    from wallet_api import require_same_origin
+    require_same_origin(request)
+    if not await request_has_authenticated_user(request):
+        raise HTTPException(status_code=401, detail="Authentication required")
+    if not await request_is_admin(request):
+        raise HTTPException(status_code=403, detail="Admin access required")
+
+
 async def request_has_pro_access(request: Request) -> bool:
     """Resolve entitlement for the signed-in user; fail closed."""
     user = await request_verified_user(request)
@@ -1108,10 +1138,7 @@ async def get_floor_state(request: Request):
 
 @app.post("/api/floor/select-agent")
 async def select_agent(request: Request, agent_id: str = Query(...)):
-    if not await request_has_authenticated_user(request):
-        raise HTTPException(status_code=401, detail="Authentication required")
-    if not await request_has_pro_access(request):
-        raise HTTPException(status_code=403, detail="Verified Pro entitlement required")
+    await require_admin(request)
     floor_engine.set_active_agent(agent_id)
     btc_price = binance_manager.get_ticker("BTCUSDT").get("price", 77300.0)
     eth_price = binance_manager.get_ticker("ETHUSDT").get("price", 2645.20)
@@ -1130,10 +1157,7 @@ async def simulate_signal(
     strategy_id: Optional[str] = Query(default=None),
     symbol: str = Query(default="BTCUSDT", description="Symbol: BTCUSDT, ETHUSDT")
 ):
-    if not await request_has_authenticated_user(request):
-        raise HTTPException(status_code=401, detail="Authentication required")
-    if not await request_has_pro_access(request):
-        raise HTTPException(status_code=403, detail="Verified Pro entitlement required")
+    await require_admin(request)
     sym = symbol.upper()
     target_catalog = STRATEGIES_CATALOG_ETH if sym == "ETHUSDT" else STRATEGIES_CATALOG
     target_map = STRATEGIES_MAP_ETH if sym == "ETHUSDT" else STRATEGIES_MAP
@@ -1183,10 +1207,7 @@ async def close_live_signal(
     """Close the real engine position requested from the signal panel."""
     from live_signal_engine import live_signal_engine
 
-    if not await request_has_authenticated_user(request):
-        raise HTTPException(status_code=401, detail="Authentication required")
-    if not await request_has_pro_access(request):
-        raise HTTPException(status_code=403, detail="Verified Pro entitlement required")
+    await require_admin(request)
 
     sym = symbol.upper()
     model = live_signal_engine.get_model(strategy_id, symbol=sym)
@@ -1319,8 +1340,12 @@ async def get_hyperliquid_portfolio(
     from portfolio_report import PERIODS, build_report, month_bounds
 
     requested = network
+    # One report costs several Hyperliquid calls from this server's IP, the same
+    # IP that sends orders: sign-in and a rate limit keep that budget safe.
+    owner = wallet_api.require_session(request)
+    wallet_api.rate_limit(request, "portfolio")
     if address is None:
-        address = wallet_api.require_session(request)
+        address = owner
         network = wallet_api.network_for(address)
     else:
         network = wallet_api.network()
@@ -1356,6 +1381,8 @@ async def get_hyperliquid_portfolio(
         open_orders=orders, month=month, month_fills=m_fills, month_funding=m_funding,
         fills_truncated=fills_cut or funding_cut, period=period, now_ms=now_ms, btc_price_at=_btc_price_lookup(),
         spot=spot, network=network)
+    if addr.lower() != owner.lower():
+        return report  # which algos a wallet runs here is private to that wallet
     try:
         from position_api import label_algos
         label_algos(report["positions"], addr, network)
@@ -1442,10 +1469,14 @@ async def get_db_status():
 
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
-    await binance_manager.register(websocket)
+    if not await binance_manager.register(websocket):
+        return
     try:
         while True:
             msg_text = await websocket.receive_text()
+            if len(msg_text) > 4096:
+                await websocket.close(code=1009)
+                break
             try:
                 data = json.loads(msg_text)
                 action = data.get("action")
@@ -1453,18 +1484,20 @@ async def websocket_endpoint(websocket: WebSocket):
                     # The public socket is intentionally read-only.  Agent selection
                     # mutates shared floor state and must use the authenticated,
                     # Pro-gated REST endpoint above.
-                    await websocket.send_json({
+                    binance_manager.send(websocket, {
                         "type": "ERROR",
                         "code": "PROTECTED_ACTION",
                         "message": "Agent selection requires a verified Pro request",
                     })
                 elif action == "PING":
-                    await websocket.send_json({"type": "PONG", "time": binance_manager.last_tick_time})
+                    binance_manager.send(websocket, {"type": "PONG", "time": binance_manager.last_tick_time})
             except Exception as ex:
                 logger.warning(f"Error handling WS message: {ex}")
     except WebSocketDisconnect:
-        binance_manager.unregister(websocket)
-    except Exception as e:
+        pass
+    except Exception as ex:
+        logger.debug("WebSocket closed: %s", ex)
+    finally:
         binance_manager.unregister(websocket)
 
 # -----------------------------------------------------------------------------
@@ -1477,6 +1510,18 @@ NO_CACHE_HEADERS = {
 }
 
 
+_SHELL_CSP: dict = {}
+
+
+def _shell_headers(index_file: str) -> dict:
+    """No-cache headers plus the CSP matching the current build of index.html."""
+    mtime = os.path.getmtime(index_file)
+    if _SHELL_CSP.get("key") != (index_file, mtime):
+        with open(index_file, encoding="utf-8") as fh:
+            _SHELL_CSP.update(key=(index_file, mtime), csp=security.page_csp(fh.read()))
+    return {**NO_CACHE_HEADERS, "Content-Security-Policy": _SHELL_CSP["csp"]}
+
+
 def _frontend_index_file() -> str:
     return os.path.join(FRONTEND_DIST_DIR, "index.html")
 
@@ -1486,7 +1531,7 @@ def _frontend_index_file() -> str:
 async def serve_root_spa():
     index_file = _frontend_index_file()
     if os.path.exists(index_file):
-        return FileResponse(index_file, headers=NO_CACHE_HEADERS)
+        return FileResponse(index_file, headers=_shell_headers(index_file))
     raise HTTPException(status_code=404, detail="Frontend build not found")
 
 
@@ -1495,7 +1540,7 @@ async def serve_root_spa():
 async def serve_app_spa():
     index_file = _frontend_index_file()
     if os.path.exists(index_file):
-        return FileResponse(index_file, headers=NO_CACHE_HEADERS)
+        return FileResponse(index_file, headers=_shell_headers(index_file))
     raise HTTPException(status_code=404, detail="Frontend build not found")
 
 
@@ -1541,10 +1586,10 @@ async def serve_frontend_not_found(full_path: str):
 
     index_file = _frontend_index_file()
     if os.path.exists(index_file):
-        return FileResponse(index_file, status_code=404, headers=NO_CACHE_HEADERS)
+        return FileResponse(index_file, status_code=404, headers=_shell_headers(index_file))
     raise HTTPException(status_code=404, detail="Frontend build not found")
 
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("main:app", host="0.0.0.0", port=8080, reload=False)
+    uvicorn.run("main:app", host="127.0.0.1", port=8080, reload=False)

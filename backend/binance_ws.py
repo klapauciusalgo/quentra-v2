@@ -9,7 +9,8 @@ import asyncio
 import json
 import logging
 import time
-from typing import Set
+from typing import Dict
+import security
 import websockets
 from fastapi import WebSocket
 from entitlements import redact_broadcast_message
@@ -20,9 +21,25 @@ logger.setLevel(logging.INFO)
 BINANCE_WS_TICKER_URL = "wss://stream.binance.com:9443/stream?streams=btcusdt@ticker/ethusdt@ticker"
 BINANCE_WS_KLINE_30M_URL = "wss://stream.binance.com:9443/ws/btcusdt@kline_30m"
 
+MAX_WS_CLIENTS = 500
+MAX_WS_CLIENTS_PER_IP = 30
+WS_QUEUE_SIZE = 256  # messages a browser may lag behind before it is dropped
+
+
+class _Client:
+    """One browser socket with its own outbox, so a slow or stalled reader only
+    ever delays itself and never the price stream or signal engine."""
+
+    def __init__(self, ip: str):
+        self.ip = ip
+        self.queue: asyncio.Queue = asyncio.Queue(maxsize=WS_QUEUE_SIZE)
+        self.task = None
+
+
 class BinanceManager:
     def __init__(self):
-        self.connected_clients: Set[WebSocket] = set()
+        self.connected_clients: Dict[WebSocket, _Client] = {}
+        self._closing: set = set()
         # Server-side subscribers (e.g. order execution) get every raw event,
         # before redaction and whether or not a browser is connected.
         self.listeners: list = []
@@ -81,23 +98,64 @@ class BinanceManager:
         if sym in self.last_kline_event_ms and timeframe in self.last_kline_event_ms[sym]:
             self.last_kline_event_ms[sym][timeframe] = int(event_time_ms)
 
-    async def register(self, websocket: WebSocket):
-        await websocket.accept()
-        self.connected_clients.add(websocket)
-        # Send initial snapshot immediately
+    async def register(self, websocket: WebSocket) -> bool:
+        """Accept a browser socket. False (and closed) when a connection limit is hit."""
+        ip = security.client_key(websocket.client.host if websocket.client else None,
+                                 websocket.headers.get("cf-connecting-ip"))
+        same_ip = sum(1 for c in self.connected_clients.values() if c.ip == ip)
+        if len(self.connected_clients) >= MAX_WS_CLIENTS or same_ip >= MAX_WS_CLIENTS_PER_IP:
+            await websocket.close(code=1013)
+            return False
+        client = _Client(ip)
+        self.connected_clients[websocket] = client  # reserve the slot before the first await
         try:
-            await websocket.send_json({
-                "type": "SNAPSHOT",
-                "ticker": self.ticker_data,
-                "tickers": self.ticker_data_map,
-                "binance_connected": self.is_connected,
-                "timestamp": int(time.time() * 1000)
-            })
-        except Exception as e:
-            logger.warning(f"Error sending snapshot: {e}")
+            await websocket.accept()
+        except Exception:
+            self.connected_clients.pop(websocket, None)
+            raise
+        self.send(websocket, {
+            "type": "SNAPSHOT",
+            "ticker": self.ticker_data,
+            "tickers": self.ticker_data_map,
+            "binance_connected": self.is_connected,
+            "timestamp": int(time.time() * 1000)
+        })
+        client.task = asyncio.create_task(self._writer(websocket, client))
+        return True
+
+    async def _writer(self, websocket: WebSocket, client: _Client):
+        try:
+            while True:
+                await websocket.send_text(await client.queue.get())
+        except Exception:  # the browser went away
+            self.unregister(websocket)
+
+    def send(self, websocket: WebSocket, message: dict | str):
+        """Queue a message for one client without waiting; drop the client when it cannot keep up."""
+        client = self.connected_clients.get(websocket)
+        if client is None:
+            return
+        try:
+            client.queue.put_nowait(message if isinstance(message, str) else json.dumps(message, separators=(",", ":")))
+        except asyncio.QueueFull:
+            logger.info("Dropping a WebSocket client that stopped reading")
+            self.unregister(websocket)
 
     def unregister(self, websocket: WebSocket):
-        self.connected_clients.discard(websocket)
+        client = self.connected_clients.pop(websocket, None)
+        if client and client.task and not client.task.done():
+            client.task.cancel()
+            # Cancelling the writer leaves the socket open: close it in the background.
+            closing = asyncio.get_running_loop().create_task(self._close(websocket))
+            self._closing.add(closing)
+            closing.add_done_callback(self._closing.discard)
+
+    @staticmethod
+    async def _close(websocket: WebSocket):
+        try:
+            await asyncio.wait_for(websocket.close(code=1013), timeout=5)
+        except Exception:
+            pass  # already closed
 
     async def broadcast(self, message: dict):
         for listener in self.listeners:
@@ -110,14 +168,9 @@ class BinanceManager:
         public_message = redact_broadcast_message(message)
         if public_message is None:
             return
-        dead_clients = set()
-        for client in self.connected_clients:
-            try:
-                await client.send_json(public_message)
-            except Exception:
-                dead_clients.add(client)
-        for dead in dead_clients:
-            self.connected_clients.discard(dead)
+        text = json.dumps(public_message, separators=(",", ":"))
+        for client in list(self.connected_clients):
+            self.send(client, text)
 
     async def start_ticker_stream(self):
         retry_delay = 2

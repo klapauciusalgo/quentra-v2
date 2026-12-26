@@ -188,6 +188,10 @@ Semua opsional. Tambahkan sebagai baris `Environment=NAMA=nilai` lewat `sudo sys
 | `QUENTRA_HL_NETWORK` | `testnet` | Network awal untuk wallet yang belum memilih (`testnet` / `mainnet`) |
 | `QUENTRA_AGENT_MASTER_KEY` | dibuat otomatis | Key Fernet untuk mengenkripsi agent wallet, pengganti file di `runtime/secrets/` |
 | `QUENTRA_LOCAL_ADMIN` | `0` | `1` mematikan login dan menganggap semua pengunjung admin. **Jangan dipakai di server publik** |
+| `QUENTRA_ALLOWED_HOSTS` | kosong (semua) | Domain yang boleh dipakai login dan trading, dipisah koma. **Disarankan** jika memakai domain sendiri, misalnya `quentra.example.com` |
+| `QUENTRA_ADMIN_WALLETS` | kosong (tidak ada) | Alamat wallet operator, dipisah koma. Hanya wallet ini yang boleh menutup sinyal algo lewat API. Paket Pro tidak memberi akses ini |
+| `QUENTRA_CORS_ORIGINS` | kosong | Situs lain yang boleh membaca API publik dari browser |
+| `QUENTRA_API_DOCS` | kosong | `1` menyalakan dokumentasi interaktif di `/docs` |
 | `ALTSEASON_DATA_DIR` | `backend/runtime/altseason_data/` | Lokasi data pipeline Altseason. Pasang di baris cron, bukan di service |
 
 ---
@@ -314,14 +318,14 @@ Hapus juga baris Altseason lewat `crontab -e` dan folder `~/quentra`.
 
 ## Pengembangan
 
-Butuh Node.js 20.18 atau lebih baru (lihat `.nvmrc`). Jalankan backend di port 8080, lalu Vite di terminal lain:
+Butuh Node.js 20.19+ atau 22.12+ (lihat `.nvmrc`). Jalankan backend di port 8080, lalu Vite di terminal lain:
 
 ```bash
 source .venv/bin/activate && ./run.sh      # backend, http://localhost:8080
 cd frontend && npm ci && npm run dev       # frontend dengan hot reload, http://localhost:5173
 ```
 
-`run.sh` dan Vite mendengarkan di semua interface (`0.0.0.0`), jadi pakai hanya di komputer lokal atau di belakang firewall.
+Keduanya hanya bisa dibuka dari komputer yang sama. `HOST=0.0.0.0 ./run.sh` membukanya ke jaringan tanpa HTTPS, jadi jangan dipakai di server publik.
 
 Test dan build:
 
@@ -342,6 +346,7 @@ backend/
 ├── signal_radar.py          # Signal Radar
 ├── binance_ws.py            # Harga dan candle live dari Binance
 ├── wallet_api.py            # Login wallet dan agent wallet
+├── security.py              # Rate limit, batas ukuran request, akses admin, CSP
 ├── executor.py              # Automation: sinyal menjadi order Hyperliquid
 ├── order_api.py, position_api.py   # Trading manual
 ├── manage_plans.py          # Atur paket Pro
@@ -372,4 +377,4 @@ research/                    # Skrip dan hasil riset
 | `/api/wallet/*` | Login, portfolio, order, posisi, dan automation (perlu sesi wallet) |
 | `WS /ws` | Harga, candle, dan sinyal real-time |
 
-Daftar lengkap ada di `/docs` saat server berjalan.
+Daftar lengkap ada di `/docs` jika server dijalankan dengan `QUENTRA_API_DOCS=1`. Tiap IP dibatasi 600 permintaan baca dan 120 permintaan tulis per menit.

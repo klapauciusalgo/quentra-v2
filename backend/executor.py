@@ -55,6 +55,12 @@ def execution_enabled(network: str) -> bool:
     return True
 
 
+def _simulated(event: dict) -> bool:
+    """Demo signals (the pixel floor) must never reach an exchange."""
+    ticket = event.get("ticket")
+    return bool(event.get("simulated") or (isinstance(ticket, dict) and ticket.get("simulated")))
+
+
 def _algo_name(strategy_id: str, ticket: dict) -> str:
     try:
         from strategy_branding import get_strategy_branding
@@ -115,7 +121,7 @@ class Executor:
     # ------------------------------------------------------------ plumbing
     async def submit(self, event: dict) -> None:
         """Broadcast listener: cheap filter, then queue for the worker."""
-        if not isinstance(event, dict) or event.get("type") not in HANDLED:
+        if not isinstance(event, dict) or event.get("type") not in HANDLED or _simulated(event):
             return
         if self._worker is None or self._worker.done():
             self._worker = asyncio.create_task(self._run())
@@ -137,6 +143,8 @@ class Executor:
 
     # ------------------------------------------------------------ dispatch
     async def handle(self, event: dict) -> None:
+        if _simulated(event):
+            return
         for net in self.networks():
             await self._handle_net(net, event)
 

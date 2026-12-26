@@ -264,8 +264,8 @@ def configure(m: Optional[PositionManager] = None) -> None:
 
 
 class TpslIn(BaseModel):
-    sl_px: Optional[float] = Field(default=None, gt=0)
-    tp_px: Optional[float] = Field(default=None, gt=0)
+    sl_px: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
+    tp_px: Optional[float] = Field(default=None, gt=0, allow_inf_nan=False)
 
 
 class CloseIn(BaseModel):
@@ -274,6 +274,8 @@ class CloseIn(BaseModel):
 
 def _trading_context(request: Request) -> tuple[str, str, str]:
     address = wallet_api.require_session(request)
+    # Orders share one lock with the signal executor: keep one client from hogging it.
+    wallet_api.rate_limit(request, "trade")
     net = wallet_api.network_for(address)
     if not execution_enabled(net):
         raise HTTPException(status_code=403, detail=f"Trading from Quentra is not enabled on {net} yet")

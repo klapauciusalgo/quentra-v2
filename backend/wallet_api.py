@@ -15,9 +15,8 @@ Networks: every wallet picks Hyperliquid testnet or mainnet (PUT /api/wallet/net
 stored per wallet). Agents, automation settings and positions are kept per network.
 Wallets that never chose use the server default (``QUENTRA_HL_NETWORK``, testnet).
 
-Cookie-session endpoints reject cross-origin browser requests: the app's CORS
-policy is permissive, so the Origin check plus SameSite=Strict is what keeps
-another site from acting with a user's session.
+Cookie-session endpoints reject cross-origin browser requests: the Origin check
+plus SameSite=Strict keeps another site from acting with a user's session.
 
 The same session signs the user in to the whole terminal: the cookie is scoped
 to /api so every API call carries it (main.request_verified_user reads it).
@@ -28,9 +27,7 @@ from __future__ import annotations
 import os
 import re
 import secrets
-import threading
 import time
-from collections import deque
 from typing import Any, Optional
 from urllib.parse import urlparse
 
@@ -39,6 +36,7 @@ from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 import hl_signing
+import security
 from hl_signing import SigningUnavailable
 from hyperliquid_info import normalize_address
 from wallet_store import SESSION_TTL_S, WalletStore
@@ -47,7 +45,8 @@ COOKIE = "quentra_wallet"
 COOKIE_PATH = "/api"
 LEGACY_COOKIE_PATH = "/api/wallet"  # sessions issued before the terminal-wide login
 # (requests, seconds) per client IP
-RATE_LIMITS = {"challenge": (20, 60), "verify": (10, 60)}
+RATE_LIMITS = {"challenge": (20, 60), "verify": (10, 60), "agent": (10, 60), "portfolio": (60, 60),
+               "trade": (60, 60)}
 PENDING_TTL_S = 15 * 60
 _HEX_SIG = re.compile(r"^0x[0-9a-fA-F]{130}$")
 
@@ -97,41 +96,22 @@ def _execution_enabled(net: str) -> bool:
 
 
 # ------------------------------------------------------------------ helpers
-_rate_lock = threading.Lock()
-_rate_hits: dict[tuple[str, str], deque] = {}
-
-
 def client_ip(request: Request) -> str:
-    # Behind the Cloudflare tunnel the peer is always localhost; Cloudflare sets
-    # CF-Connecting-IP to the real client (and strips any client-sent copy).
-    ip = request.headers.get("cf-connecting-ip") or ""
-    if not ip and request.client:
-        ip = request.client.host
-    return ip.strip() or "unknown"
+    return security.client_key(request.client.host if request.client else None, request.headers.get("cf-connecting-ip"))
 
 
 def rate_limit(request: Request, bucket: str) -> None:
     limit, window = RATE_LIMITS[bucket]
-    now = time.monotonic()
-    key = (bucket, client_ip(request))
-    with _rate_lock:
-        hits = _rate_hits.setdefault(key, deque())
-        while hits and now - hits[0] > window:
-            hits.popleft()
-        if len(hits) >= limit:
-            retry = int(window - (now - hits[0])) + 1
-            raise HTTPException(status_code=429, detail="Too many sign-in attempts. Wait a minute and try again.",
-                                headers={"Retry-After": str(retry)})
-        hits.append(now)
-        if len(_rate_hits) > 10_000:  # drop idle keys so the table cannot grow without bound
-            for k in [k for k, v in _rate_hits.items() if not v or now - v[-1] > window]:
-                _rate_hits.pop(k, None)
+    retry = security.limiter.hit(bucket, client_ip(request), limit, window)
+    if retry:
+        what = "sign-in attempts" if bucket in ("challenge", "verify") else "requests"
+        raise HTTPException(status_code=429, detail=f"Too many {what}. Wait a minute and try again.",
+                            headers={"Retry-After": str(retry)})
 
 
 def reset_rate_limits() -> None:
     """Test hook."""
-    with _rate_lock:
-        _rate_hits.clear()
+    security.limiter.reset()
 
 
 def session_token(request: Request) -> Optional[str]:
@@ -139,7 +119,19 @@ def session_token(request: Request) -> Optional[str]:
 
 
 def _host(request: Request) -> str:
-    return (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip().lower()
+    # X-Forwarded-Host is ignored: proxies pass a client-sent copy through, and this
+    # host ends up in the sign-in message. Trusting it would let a phishing site
+    # request a message for its own domain and replay the signature here.
+    return (request.headers.get("host") or "").strip().lower()
+
+
+def require_known_host(request: Request) -> None:
+    """Refuse hosts outside QUENTRA_ALLOWED_HOSTS (when set). Loopback always works."""
+    allowed = security.allowed_hosts()
+    host = _host(request)
+    name = urlparse(f"//{host}").hostname or ""
+    if allowed and host not in allowed and name not in allowed and name not in ("localhost", "127.0.0.1", "::1"):
+        raise HTTPException(status_code=403, detail="This host is not enabled on this server")
 
 
 def _is_https(request: Request) -> bool:
@@ -148,6 +140,7 @@ def _is_https(request: Request) -> bool:
 
 
 def require_same_origin(request: Request) -> None:
+    require_known_host(request)
     origin = request.headers.get("origin")
     if origin is None:  # non-browser clients; browsers always send Origin on cross-origin POSTs
         return
@@ -354,6 +347,7 @@ async def wallet_logout_all(request: Request, response: Response):
 @router.post("/agent/prepare")
 async def agent_prepare(body: PrepareIn, request: Request):
     address = require_session(request)
+    rate_limit(request, "agent")
     _require_signing()
     net = network_for(address)
     agent_address, private_key = hl_signing.new_agent_key()
@@ -367,6 +361,7 @@ async def agent_prepare(body: PrepareIn, request: Request):
 @router.post("/agent/approve")
 async def agent_approve(body: ApproveIn, request: Request):
     address = require_session(request)
+    rate_limit(request, "agent")
     _require_signing()
     if not _HEX_SIG.match(body.signature or ""):
         raise HTTPException(status_code=422, detail="Signature must be 65 bytes of hex")

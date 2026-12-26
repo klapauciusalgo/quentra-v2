@@ -1728,15 +1728,17 @@ def test_close_signal_endpoint_requires_auth_and_redacts_free_trade(client, monk
         return True
 
     monkeypatch.setattr(main, "request_has_authenticated_user", authenticated)
-    monkeypatch.setattr(main, "request_has_pro_access", free)
+    monkeypatch.setattr(main, "request_has_pro_access", verified_pro)
+    monkeypatch.setattr(main, "request_is_admin", free)
 
+    # Signed in, even as Pro, is not enough: only the operator closes a signal.
     free_response = client.post(
         "/api/signals/close?strategy_id=pippo-30m-grd&symbol=BTCUSDT",
         headers={"Authorization": "Bearer test-token"},
     )
     assert free_response.status_code == 403
 
-    monkeypatch.setattr(main, "request_has_pro_access", verified_pro)
+    monkeypatch.setattr(main, "request_is_admin", verified_pro)
     response = client.post(
         "/api/signals/close?strategy_id=pippo-30m-grd&symbol=BTCUSDT",
         headers={"Authorization": "Bearer test-token"},
@@ -1750,7 +1752,7 @@ def test_close_signal_endpoint_requires_auth_and_redacts_free_trade(client, monk
     assert payload["trade"]["exit_reason"] == "Force Close MA (-0.5%)"
 
 
-def test_mutating_floor_endpoints_require_authenticated_pro_user(client, monkeypatch):
+def test_mutating_floor_endpoints_require_the_admin(client, monkeypatch):
     async def unauthenticated(_request):
         return False
 
@@ -1761,7 +1763,8 @@ def test_mutating_floor_endpoints_require_authenticated_pro_user(client, monkeyp
         return False
 
     monkeypatch.setattr(main, "request_has_authenticated_user", unauthenticated)
-    monkeypatch.setattr(main, "request_has_pro_access", free)
+    monkeypatch.setattr(main, "request_has_pro_access", authenticated)
+    monkeypatch.setattr(main, "request_is_admin", free)
 
     simulate = client.post("/api/floor/simulate-signal?strategy_id=pippo-30m-grd&symbol=BTCUSDT")
     select = client.post("/api/floor/select-agent?agent_id=quant")
@@ -2395,6 +2398,7 @@ def test_multi_asset_signals_endpoints(client, monkeypatch):
 
     monkeypatch.setattr(main, "request_has_authenticated_user", verified_user)
     monkeypatch.setattr(main, "request_has_pro_access", verified_user)
+    monkeypatch.setattr(main, "request_is_admin", verified_user)
     res_sim = client.post("/api/floor/simulate-signal?strategy_id=pippo-30m-alpha&symbol=ETHUSDT")
     assert res_sim.status_code == 200
     sim_data = res_sim.json()

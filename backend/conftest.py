@@ -27,3 +27,12 @@ def _isolate_engine_runtime(tmp_path_factory):
     patcher.setattr(lse, "__file__", str(root / "backend" / "live_signal_engine.py"))
     yield root
     patcher.undo()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_rate_limits():
+    """Every test starts with empty rate-limit windows."""
+    import security
+
+    security.limiter.reset()
+    yield

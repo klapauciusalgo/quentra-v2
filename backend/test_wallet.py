@@ -20,7 +20,7 @@ def wstore(tmp_path):
     return WalletStore(db_path=tmp_path / "wallet.db", key_file=tmp_path / "secrets" / "master.key")
 
 
-def make_client(wstore, handler=None):
+def make_client(wstore, handler=None, peer="testclient"):
     calls = []
 
     def _handler(request: httpx.Request):
@@ -31,7 +31,7 @@ def make_client(wstore, handler=None):
     wallet_api.reset_rate_limits()
     app = FastAPI()
     app.include_router(wallet_api.router)
-    return TestClient(app, base_url="https://quentra.test"), calls
+    return TestClient(app, base_url="https://quentra.test", client=(peer, 50000)), calls
 
 
 # --------------------------------------------------------------- store
@@ -234,7 +234,7 @@ def test_wrong_signer_and_expired_nonce_are_rejected(wstore):
 
 
 def test_sign_in_is_rate_limited_per_ip(wstore):
-    client, _ = make_client(wstore)
+    client, _ = make_client(wstore, peer="127.0.0.1")  # a local proxy
     limit, _window = wallet_api.RATE_LIMITS["challenge"]
     for _ in range(limit):
         assert client.post("/api/wallet/challenge", json={"address": ADDR}).status_code == 200

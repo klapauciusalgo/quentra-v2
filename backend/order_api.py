@@ -32,6 +32,7 @@ Rules:
 from __future__ import annotations
 
 import asyncio
+import math
 from typing import Any, Optional
 
 from fastapi import APIRouter, HTTPException, Request
@@ -60,9 +61,10 @@ class OrderError(Exception):
 
 def _f(v, default: float = 0.0) -> float:
     try:
-        return float(v)
-    except (TypeError, ValueError):
+        n = float(v)
+    except (TypeError, ValueError, OverflowError):
         return default
+    return n if math.isfinite(n) else default  # JSON may carry NaN/Infinity
 
 
 def check_coin(raw) -> str:
