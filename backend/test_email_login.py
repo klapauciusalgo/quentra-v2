@@ -113,7 +113,7 @@ def test_first_code_creates_the_account_and_later_ones_reuse_it(app, outbox, sto
     clock[0] += 61
     sign_in(browser(app), outbox)
     assert store.email_account(MAIL)["id"] == me["account_id"]
-    assert outbox[-1][0] == MAIL and outbox[-1][1].startswith(code_in(outbox))
+    assert outbox[-1][0] == MAIL and outbox[-1][1].endswith(code_in(outbox))
 
 
 def test_the_answer_does_not_tell_whether_an_account_exists(app, outbox, clock):
@@ -172,6 +172,24 @@ def test_only_hashes_are_stored(app, outbox, tmp_path):
     assert challenge.encode() not in raw
     # The code alone cannot be found by hashing all one million of them.
     assert hashlib.sha256(code.encode()).hexdigest().encode() not in raw
+
+
+def test_nothing_from_the_request_reaches_the_message(app, outbox):
+    """Anyone can have a code sent to anyone: they must not be able to write part of the email."""
+    c = browser(app)
+    r = c.post("/api/wallet/email/start", json={"email": MAIL}, headers={
+        "user-agent": "<a href='https://evil.test'>Chrome</a> Windows evil.test", "host": "evil.test"})
+    assert r.status_code == 200
+    for part in outbox[-1][1:]:
+        assert "evil" not in part and "http" not in part and "<a" not in part
+    assert "Windows · Chrome" in outbox[-1][3]
+
+
+def test_gmail_sets_its_own_message_id(smtp, monkeypatch):
+    mailer.send(MAIL, "s", "t", "h")
+    monkeypatch.setenv("QUENTRA_EMAIL_FROM", "someone@gmail.com")
+    mailer.send(MAIL, "s", "t", "h")
+    assert "Message-ID:" in smtp.got[0] and "Message-ID:" not in smtp.got[1]
 
 
 # ----------------------------------------------------------------- limits

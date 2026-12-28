@@ -112,7 +112,9 @@ def send(to: str, subject: str, text: str, html: str) -> None:
     msg["To"] = to
     msg["Subject"] = subject
     msg["Date"] = formatdate()
-    msg["Message-ID"] = make_msgid(domain=cfg.sender.partition("@")[2])
+    domain = cfg.sender.partition("@")[2]
+    if domain not in ("gmail.com", "googlemail.com"):  # Gmail adds its own; one made here would look forged
+        msg["Message-ID"] = make_msgid(domain=domain)
     msg["Auto-Submitted"] = "auto-generated"
     msg.set_content(text)
     msg.add_alternative(html, subtype="html")

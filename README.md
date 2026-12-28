@@ -165,6 +165,8 @@ cd ~/quentra/backend
 
 Berlaku langsung tanpa restart. Jalankan sebagai user yang sama dengan service.
 
+**Agar tidak masuk spam:** alamat `@gmail.com` yang mengirim email otomatis mudah dianggap spam, dan reputasinya tidak bisa diatur dari server. Solusi yang tahan lama adalah mengirim dari domain sendiri dengan SPF, DKIM, dan DMARC yang lolos. Cek di Gmail lewat **Show original**: ketiganya harus `PASS`.
+
 Yang perlu diketahui:
 
 - Kode 6 digit berlaku 10 menit, sekali pakai, maksimal 5 percobaan, dan hanya di browser yang memintanya. Database hanya menyimpan hash-nya.

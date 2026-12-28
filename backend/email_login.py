@@ -24,11 +24,14 @@ import logging
 import os
 import secrets
 import time
+from datetime import datetime, timedelta, timezone
+from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Request, Response
 from pydantic import BaseModel, Field
 
 import mailer
+import push_api
 import wallet_api
 from wallet_store import EMAIL_CODE_TTL_S, EMAIL_TTL_S
 
@@ -37,6 +40,7 @@ RESEND_S = 60
 MAX_PER_ADDRESS_HOUR = 5
 MAX_PER_ADDRESS_DAY = 15
 MAX_PER_CLIENT_HOUR = 20
+DISPLAY_ZONE = timezone(timedelta(hours=7))  # the time zone the app shows
 
 # Its own two threads: a slow mail server never holds up the threads the trading engine uses.
 _senders = concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="email")
@@ -63,21 +67,43 @@ class CodeIn(BaseModel):
     connect: bool = False
 
 
-def message(code: str) -> tuple[str, str, str]:
-    """(subject, text, html)"""
+def message(code: str, device: str = "", when: Optional[datetime] = None) -> tuple[str, str, str]:
+    """(subject, text, html). `device` must come from push_api.device_label, never raw from the
+    request; the Host header is left out for the same reason. No links and no remote images:
+    nothing to click in a sign-in email, and spam filters trust it more."""
     minutes = EMAIL_CODE_TTL_S // 60
-    note = "Never share this code. Quentra will not ask for it by chat or phone. If you did not request it, ignore this email."
-    text = f"Your Quentra sign-in code is {code}\n\nIt works once and expires in {minutes} minutes.\n\n{note}\n"
-    html = f"""<!doctype html><html><body style="margin:0;padding:32px 16px;background:#f5f5f7;font-family:-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#1d1d1f">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td align="center">
-<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:440px;background:#ffffff;border-radius:20px;border:1px solid #e5e5ea"><tr><td style="padding:32px">
-<p style="margin:0 0 20px;font-size:16px;font-weight:600">Quentra</p>
-<p style="margin:0;font-size:15px;line-height:22px">Your sign-in code</p>
-<p style="margin:12px 0;padding:16px 0;border-radius:14px;background:#f5f5f7;text-align:center;font-family:Menlo,Consolas,monospace;font-size:32px;font-weight:600;letter-spacing:8px">{code}</p>
-<p style="margin:0;font-size:14px;line-height:20px">It works once and expires in {minutes} minutes.</p>
-<p style="margin:20px 0 0;font-size:12px;line-height:18px;color:#6e6e73">{note}</p>
-</td></tr></table></td></tr></table></body></html>"""
-    return f"{code} is your Quentra code", text, html
+    at = (when or datetime.now(timezone.utc)).astimezone(DISPLAY_ZONE)
+    stamp = f"{at.day} {at:%b %Y, %H:%M} (GMT+7)"
+    rows = ([("Device", device)] if device else []) + [("Requested", stamp), ("Valid for", f"{minutes} minutes, one use")]
+    ignore = "If you did not request this code, you can ignore this email. Nobody can sign in without it."
+    private = "Keep the code to yourself. The Quentra team will never ask you for it."
+    text = (f"Your Quentra sign-in code is {code}\n\nEnter it on the page where you asked to sign in.\n\n"
+            + "\n".join(f"{k}: {v}" for k, v in rows)
+            + f"\n\n{ignore} {private}\n\n--\nQuentra - Algorithmic signals and trading for BTC and ETH\nAutomated message about your sign-in request.\n")
+    details = "".join(
+        f'<tr><td class="q-dim" style="padding:6px 0;font-size:13px;line-height:20px;color:#6e6e73">{k}</td>'
+        f'<td class="q-ink" align="right" style="padding:6px 0;font-size:13px;line-height:20px;color:#1d1d1f">{v}</td></tr>' for k, v in rows)
+    html = f"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light dark"><meta name="supported-color-schemes" content="light dark"><title>Your Quentra sign-in code</title>
+<style>@media (prefers-color-scheme:dark){{.q-page{{background:#0b0c10!important}}.q-card{{background:#15171d!important;border-color:#2a2d36!important}}.q-ink{{color:#f5f5f7!important}}.q-dim{{color:#a1a1a8!important}}.q-code{{background:#1e2129!important;border-color:#343845!important}}.q-line{{border-color:#2a2d36!important}}}}</style></head>
+<body class="q-page" style="margin:0;padding:0;background:#f5f5f7;-webkit-text-size-adjust:100%">
+<div style="display:none;max-height:0;overflow:hidden">Enter it to finish signing in. Valid for {minutes} minutes.</div>
+<table role="presentation" class="q-page" width="100%" cellpadding="0" cellspacing="0" style="background:#f5f5f7;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif"><tr><td align="center" style="padding:40px 16px">
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:480px">
+<tr><td style="padding:0 4px 20px"><table role="presentation" cellpadding="0" cellspacing="0"><tr>
+<td width="32" height="32" align="center" style="width:32px;height:32px;border-radius:9px;background:#0071e3;color:#ffffff;font-size:16px;font-weight:700;line-height:32px">Q</td>
+<td class="q-ink" style="padding-left:10px;font-size:18px;font-weight:600;color:#1d1d1f">Quentra</td></tr></table></td></tr>
+<tr><td class="q-card" style="padding:32px 28px;background:#ffffff;border:1px solid #e5e5ea;border-radius:18px">
+<h1 class="q-ink" style="margin:0;font-size:22px;line-height:28px;font-weight:600;color:#1d1d1f">Your sign-in code</h1>
+<p class="q-dim" style="margin:8px 0 24px;font-size:15px;line-height:22px;color:#6e6e73">Enter it on the page where you asked to sign in.</p>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr><td class="q-code q-ink" align="center" style="padding:20px 8px 20px 16px;background:#f5f8fd;border:1px solid #d9e6f7;border-radius:14px;font-family:'SF Mono',Menlo,Consolas,monospace;font-size:34px;line-height:40px;font-weight:600;letter-spacing:8px;color:#1d1d1f">{code}</td></tr></table>
+<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin-top:20px">{details}</table>
+<p class="q-dim q-line" style="margin:20px 0 0;padding-top:20px;border-top:1px solid #e5e5ea;font-size:13px;line-height:20px;color:#6e6e73">{ignore}<br><br>{private}</p>
+</td></tr>
+<tr><td class="q-dim" align="center" style="padding:24px 12px 0;font-size:12px;line-height:18px;color:#6e6e73">Quentra &middot; Algorithmic signals and trading for BTC and ETH<br>Automated message about your sign-in request.</td></tr>
+</table></td></tr></table></body></html>"""
+    return f"Your Quentra sign-in code: {code}", text, html
 
 
 def _too_many(detail: str, retry: int) -> HTTPException:
@@ -104,10 +130,11 @@ async def email_start(body: StartIn, request: Request):
     if sent["all_day"] >= daily_limit():
         logger.warning("Email sign-in: the daily limit of %d codes is reached", daily_limit())
         raise _too_many("Email sign-in is busy right now. Try again later, or sign in with your wallet.", 3600)
+    device = push_api.device_label(request.headers.get("user-agent", ""), installed=False)
     challenge, code = secrets.token_urlsafe(24), f"{secrets.randbelow(10 ** 6):06d}"
     store.put_email_code(challenge, email, code, client, now)  # first, so that parallel requests count
     try:
-        await asyncio.get_running_loop().run_in_executor(_senders, mailer.send, email, *message(code))
+        await asyncio.get_running_loop().run_in_executor(_senders, mailer.send, email, *message(code, device))
     except mailer.RecipientRefused as exc:
         store.fail_email_code(challenge)
         raise HTTPException(status_code=422, detail="This address cannot receive email. Check the spelling.") from exc
