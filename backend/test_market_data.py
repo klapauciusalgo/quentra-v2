@@ -238,8 +238,9 @@ def test_universe_filter():
     rows += [info_row(b + "USDT") for b in ("USDC", "FDUSD", "TUSD", "EUR", "EURI", "USD1", "USDE", "USDS", "XUSD",
                                             "BFUSD", "RWUSD", "U", "RLUSD", "KGST", "TRY", "BRL")]
     out = md.parse_universe(json.dumps({"rateLimits": [{"limit": 1}], "symbols": rows}).encode())
-    assert out == {"SOLUSDT": ("SOL", 2), "PEPEUSDT": ("PEPE", 8), "1INCHUSDT": ("1INCH", 4), "BIGUSDT": ("BIG", 0),
+    assert {s: v[:2] for s, v in out.items()} == {"SOLUSDT": ("SOL", 2), "PEPEUSDT": ("PEPE", 8), "1INCHUSDT": ("1INCH", 4), "BIGUSDT": ("BIG", 0),
                    "USTCUSDT": ("USTC", 2), "PAXGUSDT": ("PAXG", 2)}
+    assert not any(v.stock for v in out.values())
     with pytest.raises(ValueError):
         md.parse_universe(b'{"symbols": []}')
 
@@ -253,7 +254,7 @@ def test_prices_survive_new_listings_and_garbage():
     assert set(out) == {"OK", "NOOPEN", "NOHIGH"}
     assert out["OK"].change == pytest.approx(10) and out["NOOPEN"].change == 0
     assert out["NOHIGH"][2:] == (110, 110, 0)
-    body = md.build_coins({n: (n, 2) for n in names}, out, {}, 1.0, False, None)
+    body = md.build_coins({n: md.Listing(n, 2) for n in names}, out, {}, 1.0, False, None)
     json.loads(gzip.decompress(body), parse_constant=lambda c: pytest.fail(c))
 
 
@@ -274,8 +275,8 @@ def test_coins_contract(fake, web):
     assert set(sol) == {"symbol", "base", "price", "change", "high", "low", "volume", "decimals", "rsi", "spark"}
     assert len(sol["spark"]) == 24 and sol["spark"][-1] == 110
     hour = NOW // HOUR
-    closes = [fake.close("SOLUSDT", h * HOUR) for h in range(hour - 719, hour + 1)]
-    four = [c for _, c in md.four_hour_closes(range(hour - 719, hour + 1), closes)]
+    closes = [fake.close("SOLUSDT", h * HOUR) for h in range(hour - md.SCAN_BARS + 1, hour + 1)]
+    four = [c for _, c in md.four_hour_closes(range(hour - md.SCAN_BARS + 1, hour + 1), closes)]
     assert sol["rsi"] == round(reference_rsi(four[:-1] + [110.0]), 1)
     assert sol["spark"][:-1] == [round(c, 2) for c in closes[-24:-1]]
 
@@ -591,28 +592,32 @@ def many(n):
     return FakeBinance([f"C{i:03d}USDT" for i in range(n)])
 
 
+def hourly(fake):
+    return [c[2] for c in fake.calls if c[1] == "klines" and c[2]["interval"] == "1h"]
+
+
 def test_first_scan_loads_everything_then_only_new_bars():
     async def go():
         fake = many(40)
         svc = service(fake)
         fake.delay = 0.001
         assert await svc.scan() is True
-        first = [c[2] for c in fake.calls if c[1] == "klines"]
-        assert len(first) == 40 and all(q["limit"] == "720" and "startTime" not in q for q in first)
+        first = hourly(fake)
+        assert len(first) == 40 and all(q["limit"] == str(md.SCAN_BARS) and "startTime" not in q for q in first)
         assert [q["symbol"] for q in first[:3]] == ["C000USDT", "C001USDT", "C002USDT"]  # most traded first
         assert 1 < fake.peak <= md.SCAN_CONCURRENCY <= 6
-        assert svc.rsi_as_of and all(len(s.hours) == 720 for s in svc.scans.values())
+        assert svc.rsi_as_of and all(len(s.hours) == md.SCAN_BARS for s in svc.scans.values())
 
         fake.calls.clear()
         fake.now, fake.revision = NOW + 2 * HOUR, 4
         await svc.scan()
-        later = [c[2] for c in fake.calls if c[1] == "klines"]
+        later = hourly(fake)
         assert len(later) == 40 and all(int(q["limit"]) <= 6 for q in later)
         hour = int(fake.now) // HOUR
         for symbol, scan in svc.scans.items():
-            assert list(scan.hours) == list(range(hour - 719, hour + 1))
+            assert list(scan.hours) == list(range(hour - md.SCAN_BARS + 1, hour + 1))
             assert list(scan.closes) == [fake.close(symbol, h * HOUR) for h in scan.hours]
-        assert svc.memory_bytes() < 40 * 720 * 12 + 50_000
+        assert svc.memory_bytes() < 40 * md.SCAN_BARS * 12 + 50_000
         await svc.stop()
     asyncio.run(go())
 
@@ -630,7 +635,7 @@ def test_scan_catches_up_after_a_gap(fake, hours, full):
         assert ("startTime" not in q) is full
         hour = int(fake.now) // HOUR
         scan = svc.scans["SOLUSDT"]
-        assert scan.hours[-1] == hour and len(scan.hours) >= 719
+        assert scan.hours[-1] == hour and len(scan.hours) >= md.SCAN_BARS - 1
         for h, c in zip(scan.hours, scan.closes):
             assert c == fake.close("SOLUSDT", h * HOUR)
         await svc.stop()
@@ -648,7 +653,7 @@ def test_one_failing_coin_does_not_stop_the_scan(caplog):
         assert next(c for c in doc["coins"] if c["symbol"] == "C007USDT")["rsi"] is None
         fake.fail.clear()
         await svc.scan()
-        assert len(svc.scans["C007USDT"].hours) == 720
+        assert len(svc.scans["C007USDT"].hours) == md.SCAN_BARS
         await svc.stop()
     with caplog.at_level(logging.WARNING):
         asyncio.run(go())
@@ -698,14 +703,17 @@ def test_scan_requests_are_spaced():
 
 def test_scan_pacing(fake):
     svc = service(fake)
-    svc._scan_started = NOW
-    assert svc.scan_due() == NOW + 1800  # nobody looks
+    start = svc._scan_started = NOW + 60
+    assert svc.scan_due() == start + 1800  # nobody looks
     svc.last_read = NOW
-    assert svc.scan_due() == NOW + 300
+    assert svc.scan_due() == start + 300
     fake.now = NOW + 899
-    assert svc.scan_due() == NOW + 300
+    assert svc.scan_due() == start + 300
+    svc._scan_started = NOW + 1700  # a 30m bar closes before the next regular scan
+    assert svc.scan_due() == NOW + 1800 + md.FRAME_SETTLE
     fake.now = NOW + 900
-    assert svc.scan_due() == NOW + 1800
+    svc._scan_started = start
+    assert svc.scan_due() == start + 1800
 
 
 def test_background_loop_starts_late_and_speeds_up_for_readers(fake):

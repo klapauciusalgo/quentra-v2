@@ -375,6 +375,8 @@ Hapus juga baris Altseason lewat `crontab -e` dan folder `~/quentra`.
 12. **Markets dan Screener**:
     - Markets: chart semua pair USDT spot Binance (candle, volume, RSI, MA; 30M sampai 1W) dengan pencarian, favorit, dan harga live.
     - Screener: tabel semua coin dengan perubahan 24 jam, volume, dan RSI 14 (4H), plus filter gainers, losers, oversold, dan overbought. Klik coin untuk membuka chart-nya.
+    - Filter Screener bisa disusun sendiri dan digabung dengan All (semua cocok) atau Any (salah satu cocok): harga di atas, di bawah, atau baru menembus EMA 25/50/111, RSI 14 di atas atau di bawah angka yang diketik, urutan EMA, dan return dibanding BTC. EMA dan RSI tersedia di 30M, 1H, 4H, 1D, dan 1W. Kombinasi filter bisa disimpan di browser.
+    - Market breadth: persentase coin di atas EMA per timeframe. Saham ter-tokenisasi bisa disembunyikan.
     - Data publik Binance tanpa API key, hanya disimpan di memori. Algo dan trading tetap untuk BTC dan ETH saja.
 
 ---

@@ -1,5 +1,6 @@
 // Pure Screener logic (unit-tested in ScreenerDashboard.test.js).
 import { RSI_OVERBOUGHT, RSI_OVERSOLD, filterCoins, searchCoins, sortCoins } from '../../utils/markets.js';
+import { applyConditions, findBtc } from './ScreenerConditions.js';
 
 export const PAGE_SIZE = 50;
 export const MIN_CARD_VOLUME = 1e6;
@@ -19,7 +20,9 @@ export const NATURAL_SORT = {
 export const SORT_OPTIONS = [
   { key: 'volume', label: '24h volume' },
   { key: 'change', label: '24h change' },
-  { key: 'rsi', label: 'RSI 14, 4H' },
+  { key: 'rsi', label: 'RSI 14' },
+  { key: 'trendScore', label: 'Trend' },
+  { key: 'btc7', label: '7D vs BTC' },
   { key: 'price', label: 'Price' },
   { key: 'base', label: 'Coin name' },
 ];
@@ -34,10 +37,12 @@ export const nextSort = (active, key) => (
   active?.key === key ? { key, dir: active.dir === 'asc' ? 'desc' : 'asc' } : { key, dir: defaultDir(key) }
 );
 
-/** Rows for the current filter, search and sort. Without a chosen sort the filter (or search) order stays. */
-export function selectCoins(coins, { filter, favorites, query, sort }) {
-  const rows = searchCoins(filterCoins(coins, filter, favorites), query);
-  return sort ? sortCoins(rows, sort.key, sort.dir) : rows;
+/** Rows for the current tab, conditions, search and sort. Without a chosen sort the tab (or search) order stays. */
+export function selectCoins(coins, { filter, favorites, query, sort, screen = null, btc = findBtc(coins) }) {
+  const pool = screen ? applyConditions(coins, screen, btc) : coins;
+  const rows = searchCoins(filterCoins(pool, filter, favorites), query);
+  // The RSI column can show another timeframe than the 4H of the tabs: sort by what is shown.
+  return sort ? sortCoins(rows, sort.key === 'rsi' && rows[0] && 'rsiShown' in rows[0] ? 'rsiShown' : sort.key, sort.dir) : rows;
 }
 
 /** Same rows in the same order with fresh values; coins that left the list are dropped. */
@@ -65,8 +70,17 @@ export const isRsiPending = (data) => data.rsi_as_of == null || !data.coins.some
 export const rsiZone = (rsi) => (!isNum(rsi) ? null : rsi <= RSI_OVERSOLD ? 'Oversold' : rsi >= RSI_OVERBOUGHT ? 'Overbought' : null);
 
 /** What to say when the list is empty; `action` is the button: clear the search or show all coins. */
-export function emptyState({ filter, query, rsiPending }) {
+export function emptyState({ filter, query, rsiPending, screen = null, loading = false }) {
   const q = query.trim();
+  if (screen?.conditions.length) {
+    const many = screen.conditions.length > 1 && screen.match === 'all';
+    return {
+      title: q ? `No match for “${q}” with your conditions` : `No coin matches ${many ? 'all your conditions' : 'your conditions'}`,
+      text: loading ? 'EMA data is still loading, so matches may appear in a few minutes.'
+        : many ? 'Remove a condition, or choose “Any” so that one match is enough.' : 'Try another value or timeframe.',
+      action: 'conditions',
+    };
+  }
   if (q) {
     return filter === 'all'
       ? { title: `No coin matches “${q}”`, text: 'Check the spelling or try the ticker, like SOL.', action: 'clear' }
@@ -86,7 +100,7 @@ export function emptyState({ filter, query, rsiPending }) {
   }
 }
 
-const FIELDS = ['symbol', 'price', 'change', 'high', 'low', 'volume', 'decimals', 'rsi'];
+const FIELDS = ['symbol', 'price', 'change', 'high', 'low', 'volume', 'decimals', 'rsi', 'rsiShown', 'trend', 'btc7'];
 
 /** True when a row would look the same, so a refresh can skip it. */
 export function sameCoin(a, b) {

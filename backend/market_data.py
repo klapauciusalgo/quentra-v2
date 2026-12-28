@@ -1,11 +1,13 @@
 """Market data for the Markets and Screener pages (public, read-only, Binance spot).
 
-GET /api/markets/coins    every USDT pair: price, 24h change/high/low/volume, RSI 14 (4H), 24h sparkline
+GET /api/markets/coins    every USDT pair: price, 24h change/high/low/volume, RSI 14 (4H), 24h sparkline;
+                          with signals=1 also EMA 25/50/111 and RSI on 30m, 1h, 4h, 1d, 1w and 7/30 day changes
 GET /api/markets/klines   candles of one coin, paged backwards with end_time
 
 Prices are fetched on demand and shared for a few seconds. RSI and sparklines come from a
-background scan that keeps the last 30 days of hourly closes per coin in memory and derives
-UTC-aligned 4H closes from them. Nothing is written to disk. This module is independent of
+background scan that keeps the last 31 days of hourly closes per coin in memory and derives
+UTC-aligned 4H closes from them. The same scan keeps a small EMA/RSI state per timeframe
+(market_indicators.py) and asks for new candles only when a bar has closed. Nothing is written to disk. This module is independent of
 the BTC/ETH signal engine and of /api/klines.
 
 All state is touched on the event loop only; parsing, RSI and gzip run in two worker threads
@@ -22,6 +24,7 @@ import os
 import re
 import time
 from array import array
+from bisect import bisect_right
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Awaitable, Callable, NamedTuple, Optional
@@ -29,6 +32,9 @@ from typing import Any, Awaitable, Callable, NamedTuple, Optional
 import httpx
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response
+
+import market_indicators as mi
+from market_indicators import RSI_PERIOD, RsiState, rsi_step, rsi_value
 
 logger = logging.getLogger(__name__)
 
@@ -54,14 +60,16 @@ SCAN_TICK = 15
 SCAN_CONCURRENCY = 5
 SCAN_SPACING = 0.05          # seconds between request starts: at most 20 requests (40 weight) a second
 SCAN_OUTAGE = 25             # consecutive failures that mean "upstream is down", not "one bad coin"
-SCAN_BARS = 720              # 30 days of 1h bars = 180 4H bars; the RSI seed has faded by then
-RSI_PERIOD = 14
+SCAN_BARS = 744              # 31 days of 1h bars = 186 4H bars; the RSI seed has faded by then
 SPARK_BARS = 24
 HOUR = 3600
 FOUR_HOURS = 4 * HOUR
 
 INTERVALS = {"30m": 1800, "1h": HOUR, "4h": FOUR_HOURS, "1d": 86400, "1w": 7 * 86400}
 WEEK_OFFSET = 4 * 86400      # weekly bars open on Monday; the epoch was a Thursday
+FRAME_FETCH_ORDER = ("4h", "1d", "30m", "1w")  # 1h comes from the hourly closes
+FRAME_SETTLE = 20            # seconds after a bar closes before it is read
+FRAME_MAX_BEHIND = 3         # bars; an older state is not shown
 MAX_LIMIT = 1000
 MIN_END_TIME = 1483228800    # 2017-01-01, before the first Binance candle
 LATEST_TTL = 8
@@ -208,16 +216,32 @@ def tick_decimals(tick: Any) -> int:
     return len(f"{value:.12f}".rstrip("0").partition(".")[2])
 
 
-def parse_universe(raw: bytes) -> dict[str, tuple[str, int]]:
-    """{symbol: (base, price decimals)} from exchangeInfo. The document is reduced while it is
+class Listing(NamedTuple):
+    base: str
+    decimals: int
+    stock: bool = False  # a tokenized share or fund, e.g. NVDAB
+
+
+def is_stock(base: str, band: Optional[tuple]) -> bool:
+    """Binance has no field for tokenized stocks. They end in B and trade in a narrower price band
+    than coins (0.8-1.2 instead of 0.5-2), which leaves out BNB, ARB and SHIB."""
+    return len(base) > 1 and base.endswith("B") and band == (0.8, 1.2)
+
+
+def parse_universe(raw: bytes) -> dict[str, Listing]:
+    """{symbol: Listing} from exchangeInfo. The document is reduced while it is
     being parsed, so its full object tree (~2.6 MB of JSON) never exists in memory."""
     def reduce(obj: dict) -> Any:
         if "filterType" in obj:
-            return obj.get("tickSize")  # None for every filter but PRICE_FILTER
+            if "bidMultiplierDown" in obj:
+                return (_num(obj["bidMultiplierDown"]), _num(obj.get("askMultiplierUp")))
+            return obj.get("tickSize")  # None for every other filter but PRICE_FILTER
         if "baseAsset" in obj:
-            tick = next((f for f in obj.get("filters") or () if f), None)
+            filters = obj.get("filters") or ()
+            tick = next((f for f in filters if isinstance(f, str)), None)
+            band = next((f for f in filters if isinstance(f, tuple)), None)
             return (obj.get("symbol"), obj["baseAsset"], obj.get("quoteAsset"), obj.get("status"),
-                    obj.get("isSpotTradingAllowed", True), tick)
+                    obj.get("isSpotTradingAllowed", True), tick, band)
         return obj
 
     doc = json.loads(raw, object_hook=reduce)
@@ -225,10 +249,10 @@ def parse_universe(raw: bytes) -> dict[str, tuple[str, int]]:
     for row in doc["symbols"]:
         if not isinstance(row, tuple):
             continue
-        symbol, base, quote, status, spot, tick = row
+        symbol, base, quote, status, spot, tick, band = row
         if (quote == "USDT" and status == "TRADING" and spot and base not in EXCLUDED_BASES
                 and isinstance(symbol, str) and SYMBOL_RE.fullmatch(symbol)):
-            out[symbol] = (base, tick_decimals(tick))
+            out[symbol] = Listing(base, tick_decimals(tick), is_stock(base, band))
     if not out:
         raise ValueError("no tradable symbols")
     return out
@@ -287,34 +311,7 @@ def parse_candles(raw: bytes, before: Optional[int]) -> tuple[list[dict], int]:
     return [bars[t] for t in sorted(bars)], len(rows)
 
 
-# ----------------------------------------------------------------- RSI (4H)
-class RsiState(NamedTuple):
-    """Wilder averages after `changes` price changes."""
-    changes: int
-    gain: float
-    loss: float
-    close: float
-
-
-def rsi_step(state: RsiState, close: float) -> RsiState:
-    """One more bar, exactly as calculateRsiData in frontend/src/components/TradingChart.jsx."""
-    n = state.changes + 1
-    delta = close - state.close
-    up, down = max(delta, 0.0), max(-delta, 0.0)
-    if n <= RSI_PERIOD:
-        return RsiState(n, state.gain + up / RSI_PERIOD, state.loss + down / RSI_PERIOD, close)
-    return RsiState(n, (state.gain * (RSI_PERIOD - 1) + up) / RSI_PERIOD,
-                    (state.loss * (RSI_PERIOD - 1) + down) / RSI_PERIOD, close)
-
-
-def rsi_value(state: Optional[RsiState]) -> Optional[float]:
-    if state is None or state.changes < RSI_PERIOD:
-        return None
-    if state.loss == 0:
-        return 100.0
-    return round(100 - 100 / (1 + state.gain / state.loss), 4)
-
-
+# ------------------------------------------------------------- hourly closes
 def four_hour_closes(hours, closes) -> list[tuple[int, float]]:
     """[(4H bucket number, close)]: the last hourly close inside each UTC 4H bar."""
     out: list[tuple[int, float]] = []
@@ -377,29 +374,68 @@ def live_indicators(scan: CoinScan, price: float, price_time: float) -> tuple[Op
     return rsi_value(state), spark
 
 
+def change_since(scan: CoinScan, price: float, price_time: float, days: int) -> Optional[float]:
+    """Change in % against the price `days` ago; None for a coin that was not trading then."""
+    target = int((price_time - days * 86400) // HOUR) - 1  # the last hour that had closed by then
+    i = bisect_right(scan.hours, target) - 1
+    if i < 0 or target - scan.hours[i] > 24:
+        return None
+    return round((price / scan.closes[i] - 1) * 100, 2)
+
+
+def hourly_frame(scan: CoinScan, old: Optional[mi.Frame]) -> Optional[mi.Frame]:
+    if old is not None and not scan.hours[0] * HOUR <= old.bar <= scan.hours[-1] * HOUR:
+        old = None
+    if old is not None and old.bar == scan.hours[-1] * HOUR:
+        return old
+    return mi.advance(old, [(h * HOUR, c) for h, c in zip(scan.hours, scan.closes)])
+
+
 # ----------------------------------------------------------------- responses
 def _pack(doc: dict) -> bytes:
     return gzip.compress(json.dumps(doc, separators=(",", ":"), allow_nan=False).encode(), 6, mtime=0)
 
 
 def build_coins(universe: dict, prices: dict[str, PriceRow], scans: dict[str, CoinScan], as_of: float,
-                stale: bool, rsi_as_of: Optional[float]) -> bytes:
+                stale: bool, rsi_as_of: Optional[float], frames: Optional[dict] = None,
+                signals_as_of: Optional[float] = None) -> bytes:
+    """`frames` ({symbol: {timeframe: Frame}}) adds the Screener's signals."""
     coins = []
+    loaded = 0
     for symbol, row in sorted(prices.items(), key=lambda kv: (-kv[1].volume, kv[0])):
         if symbol not in universe:
             continue
-        base, decimals = universe[symbol]
+        base, decimals, stock = universe[symbol]
         scan = scans.get(symbol)
         rsi, spark = live_indicators(scan, row.price, as_of) if scan else (None, [])
-        coins.append({
+        coin = {
             "symbol": symbol, "base": base, "price": round(row.price, decimals), "change": round(row.change, 2),
             "high": round(row.high, decimals), "low": round(row.low, decimals),
             "volume": round(row.volume) if row.volume >= 1000 else round(row.volume, 2), "decimals": decimals,
             "rsi": None if rsi is None else round(rsi, 1),
             "spark": [round(v, decimals) for v in spark] if len(spark) > 1 else None,
-        })
-    return _pack({"as_of": int(as_of), "stale": stale, "rsi_as_of": None if rsi_as_of is None else int(rsi_as_of),
-                  "count": len(coins), "coins": coins})
+        }
+        if stock:
+            coin["stock"] = True
+        if frames is not None:
+            own = frames.get(symbol) or {}
+            loaded += len(own)
+            coin["change7"] = change_since(scan, row.price, as_of, 7) if scan else None
+            coin["change30"] = change_since(scan, row.price, as_of, 30) if scan else None
+            coin["tf"] = {}
+            for tf in mi.TIMEFRAMES:
+                frame = own.get(tf)
+                fresh = frame is not None and as_of < frame.bar + FRAME_MAX_BEHIND * INTERVALS[tf]
+                coin["tf"][tf] = values = mi.snapshot(frame, row.price) if fresh else None
+                if tf == "4h" and values:
+                    values[-1] = coin["rsi"]  # one 4H RSI everywhere on the page
+        coins.append(coin)
+    doc = {"as_of": int(as_of), "stale": stale, "rsi_as_of": None if rsi_as_of is None else int(rsi_as_of),
+           "count": len(coins)}
+    if frames is not None:
+        doc["signals_as_of"] = None if signals_as_of is None else int(signals_as_of)
+        doc["signals_loaded"] = int(100 * loaded / (len(coins) * len(mi.TIMEFRAMES))) if coins else 0
+    return _pack({**doc, "coins": coins})
 
 
 class Page(NamedTuple):
@@ -419,16 +455,17 @@ class MarketData:
         self._flights: dict[Any, asyncio.Task] = {}
         self._failed_at: dict[str, float] = {}
 
-        self.universe: dict[str, tuple[str, int]] = {}
+        self.universe: dict[str, Listing] = {}
         self._universe_due = 0.0
         self.prices: dict[str, PriceRow] = {}
         self.prices_at = 0.0
-        self._coins_key: Any = None
-        self._coins_body = b""
+        self._coins: dict[bool, tuple[Any, bytes]] = {}  # by "with signals": (key, body)
         self.pages: OrderedDict[tuple, Page] = OrderedDict()
 
         self.scans: dict[str, CoinScan] = {}
+        self.frames: dict[str, dict[str, mi.Frame]] = {}
         self.rsi_as_of: Optional[float] = None
+        self.signals_as_of: Optional[float] = None
         self.last_read = 0.0
         self._scan_due_at: Optional[float] = None  # set only to retry sooner than usual
         self._scan_started = 0.0
@@ -490,7 +527,9 @@ class MarketData:
         self._universe_due = self.now() + UNIVERSE_TTL
         for symbol in [s for s in self.scans if s not in universe]:
             del self.scans[symbol]
-        self._coins_key = None
+        for symbol in [s for s in self.frames if s not in universe]:
+            del self.frames[symbol]
+        self._coins.clear()
         logger.info("Market universe: %d USDT pairs", len(universe))
 
     async def ensure_universe(self) -> None:
@@ -520,18 +559,21 @@ class MarketData:
             raise UpstreamError("prices unavailable")
         await self._join(self._flight("prices", self._load_prices), bool(self.prices))
 
-    async def coins(self) -> bytes:
+    async def coins(self, signals: bool = False) -> bytes:
         self.last_read = self.now()
         await self.ensure_prices()
         stale = self.now() - self.prices_at > PRICE_STALE_AFTER
-        key = (self.prices_at, stale, self.rsi_as_of)
-        if key != self._coins_key:
+        key = (self.prices_at, stale, self.rsi_as_of, self.signals_as_of if signals else None)
+        cached = self._coins.get(signals)
+        if cached is None or cached[0] != key:
             async def build() -> bytes:
-                body = await self._run(build_coins, self.universe, self.prices, dict(self.scans), key[0], stale, key[2])
-                self._coins_key, self._coins_body = key, body
+                frames = {s: dict(own) for s, own in self.frames.items()} if signals else None
+                body = await self._run(build_coins, self.universe, self.prices, dict(self.scans), key[0], stale,
+                                       key[2], frames, key[3])
+                self._coins[signals] = (key, body)
                 return body
-            return await asyncio.shield(self._flight(("coins", key), build))
-        return self._coins_body
+            return await asyncio.shield(self._flight(("coins", signals, key), build))
+        return cached[1]
 
     # ---- candles
     async def klines(self, symbol: str, interval: str, limit: int, end_time: Optional[int]) -> bytes:
@@ -598,6 +640,36 @@ class MarketData:
         scan = await self._run(merge_hourly, old, bars, self.now())
         if scan is not None and symbol in self.universe:
             self.scans[symbol] = scan
+            own = self.frames.setdefault(symbol, {})
+            frame = await self._run(hourly_frame, scan, own.get("1h"))
+            if frame is not None:
+                own["1h"] = frame
+
+    # ---- EMA/RSI per timeframe
+    def _frames_due(self) -> list[tuple[str, str]]:
+        """(symbol, timeframe) pairs whose running bar has closed, the first to read last."""
+        now = self.now()
+        by_volume = sorted(self.universe, key=lambda s: -self.prices[s].volume if s in self.prices else 0.0)
+        due = []
+        for tf in FRAME_FETCH_ORDER:
+            for symbol in by_volume:
+                frame = self.frames.get(symbol, {}).get(tf)
+                if frame is None or now >= frame.bar + INTERVALS[tf] + FRAME_SETTLE:
+                    due.append((symbol, tf))
+        return due[::-1]
+
+    async def _load_frame(self, item: tuple[str, str]) -> None:
+        symbol, tf = item
+        old = self.frames.get(symbol, {}).get(tf)
+        params: dict[str, Any] = {"symbol": symbol, "interval": tf, "limit": mi.SEED_BARS + 1}
+        behind = 0 if old is None else int(self.now() - old.bar) // INTERVALS[tf]
+        if old is not None and behind < mi.SEED_BARS:
+            params.update(startTime=old.bar * 1000, limit=behind + 2)
+        else:
+            old = None
+        frame = await self._fetch("klines", params, lambda raw: mi.advance(old, mi.parse_closes(raw)))
+        if frame is not None and symbol in self.universe:
+            self.frames.setdefault(symbol, {})[tf] = frame
 
     async def scan(self) -> bool:
         """Bring every coin up to date. False when the scan was given up (upstream down)."""
@@ -610,14 +682,40 @@ class MarketData:
                 self._scan_due_at = self.now() + SCAN_RETRY
                 return False
         queue = sorted(self.universe, key=lambda s: -self.prices[s].volume if s in self.prices else 0.0)[::-1]
-        failed: list[str] = []
+        failed = await self._sweep(queue, self._scan_symbol)
+        if failed is None or (self.universe and not self.scans):
+            return self._give_up()
+        self.rsi_as_of = self.now()
+        logger.info("Market scan: %d coins in %.1f s, %d requests, %d failed", len(self.scans),
+                    time.monotonic() - started, self.client.requests - requests, failed)
+
+        started, requests = time.monotonic(), self.client.requests
+        due = self._frames_due()
+        failed = await self._sweep(due, self._load_frame)
+        if failed is None:
+            return self._give_up()
+        self.signals_as_of = self.now()
+        if self.client.requests > requests:
+            logger.info("Market signals: %d requests in %.1f s, %d failed", self.client.requests - requests,
+                        time.monotonic() - started, failed)
+        return True
+
+    def _give_up(self) -> bool:
+        self._scan_due_at = self.now() + SCAN_RETRY
+        logger.warning("Market scan stopped: Binance does not answer. Next try in %d s", SCAN_RETRY)
+        return False
+
+    async def _sweep(self, queue: list, work: Callable[[Any], Awaitable]) -> Optional[int]:
+        """Run `work` for every item, taken from the end, a few at a time and evenly spaced. Failed
+        items get a second try. Returns how many still failed; None when Binance is down."""
+        failed: list = []
         streak = 0
         next_start = 0.0
 
         async def worker(retry: bool) -> None:
             nonlocal streak, next_start
             while queue and streak < SCAN_OUTAGE:
-                symbol = queue.pop()
+                item = queue.pop()
                 clock = time.monotonic()
                 next_start = max(next_start + SCAN_SPACING, clock)
                 if next_start > clock:
@@ -625,18 +723,18 @@ class MarketData:
                 while self.client.pause_left():
                     await self.sleep(self.client.pause_left() + 0.5)
                 try:
-                    await self._scan_symbol(symbol)
+                    await work(item)
                     streak = 0
                 except UpstreamPaused:
-                    queue.append(symbol)
+                    queue.append(item)
                 except UpstreamRejected:
                     streak = 0
-                    logger.info("Market scan: %s was refused", symbol)
+                    logger.info("Market scan: %s was refused", item)
                 except Exception as exc:
                     streak += 1
-                    failed.append(symbol)
+                    failed.append(item)
                     if retry:
-                        logger.warning("Market scan: %s failed: %s", symbol, exc or type(exc).__name__)
+                        logger.warning("Market scan: %s failed: %s", item, exc or type(exc).__name__)
 
         async def run(retry: bool) -> None:
             tasks = [asyncio.ensure_future(worker(retry)) for _ in range(SCAN_CONCURRENCY)]
@@ -650,21 +748,18 @@ class MarketData:
         if failed and streak < SCAN_OUTAGE:
             queue, failed = failed, []
             await run(True)
-        if streak >= SCAN_OUTAGE or (self.universe and not self.scans):
-            self._scan_due_at = self.now() + SCAN_RETRY
-            logger.warning("Market scan stopped: Binance does not answer. Next try in %d s", SCAN_RETRY)
-            return False
-        self.rsi_as_of = self.now()
-        logger.info("Market scan: %d coins in %.1f s, %d requests, %d failed", len(self.scans),
-                    time.monotonic() - started, self.client.requests - requests, len(failed))
-        return True
+        return None if streak >= SCAN_OUTAGE else len(failed)
 
     def scan_due(self) -> float:
         """Unix time of the next scan. Moves closer as soon as someone reads /coins."""
         if self._scan_due_at is not None:
             return self._scan_due_at
         active = self.now() - self.last_read < SCAN_ACTIVE_WINDOW
-        return self._scan_started + (SCAN_ACTIVE_EVERY if active else SCAN_IDLE_EVERY)
+        if not active:
+            return self._scan_started + SCAN_IDLE_EVERY
+        # Sooner when a 30m bar closes in between, so the signals follow right after the close.
+        close = (self._scan_started - FRAME_SETTLE) // 1800 * 1800 + 1800 + FRAME_SETTLE
+        return min(self._scan_started + SCAN_ACTIVE_EVERY, close)
 
     async def run_forever(self) -> None:
         await self.sleep(SCAN_START_DELAY)
@@ -682,7 +777,7 @@ class MarketData:
     def memory_bytes(self) -> int:
         """Bytes held by the hourly closes and the cached pages."""
         return (sum(len(s.hours) * s.hours.itemsize + len(s.closes) * s.closes.itemsize for s in self.scans.values())
-                + sum(len(p.body) for p in self.pages.values()) + len(self._coins_body))
+                + sum(len(p.body) for p in self.pages.values()) + sum(len(body) for _, body in self._coins.values()))
 
     def start(self) -> None:
         if self._task is None or self._task.done():
@@ -749,9 +844,12 @@ def _whole(name: str, value: str, low: int, high: int, hint: str) -> int:
 
 
 @router.get("/api/markets/coins")
-async def get_coins(request: Request):
+async def get_coins(
+    request: Request,
+    signals: str = Query(default="", description="1 adds EMA 25/50/111 and RSI per timeframe and 7/30 day changes"),
+):
     try:
-        body = await service.coins()
+        body = await service.coins(signals == "1")
     except UpstreamError:
         raise _unavailable()
     return await _respond(request, body)
