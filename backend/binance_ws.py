@@ -13,6 +13,7 @@ from typing import Dict
 import security
 import websockets
 from fastapi import WebSocket
+import market_data
 from entitlements import redact_broadcast_message
 
 logger = logging.getLogger("binance_ws")
@@ -213,6 +214,9 @@ class BinanceManager:
                             "symbol": sym,
                             "price": price,
                             "change_24h_pct": change_pct,
+                            # Start of the UTC day: the browser shows the change since then.
+                            "day": event_time // 86_400_000,
+                            "day_open": market_data.service.day_open(sym),
                             "high_24h": high_24h,
                             "low_24h": low_24h,
                             "volume_24h": volume_24h,

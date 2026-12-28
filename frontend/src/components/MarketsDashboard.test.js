@@ -49,7 +49,7 @@ test('moving average: aligned to the candle that completes the window', () => {
   assert.deepEqual(movingAverage([], 3), []);
 });
 
-test('live price moves the 24h change, high and low along', () => {
+test('live price moves today\'s change, high and low along', () => {
   const coin = { symbol: 'XUSDT', price: 110, change: 10, high: 112, low: 95, volume: 5 };
   const up = withLivePrice(coin, 120);
   assert.equal(up.price, 120);

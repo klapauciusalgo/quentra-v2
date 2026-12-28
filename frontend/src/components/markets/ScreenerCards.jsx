@@ -19,7 +19,7 @@ function HighlightCard({ title, coin, empty, detail, onOpen }) {
       <span className="mt-2 flex items-center gap-2.5 min-w-0">
         <CoinLogo base={coin.base} />
         <span className="flex-1 min-w-0 truncate text-[15px] font-semibold text-apple-text">{coin.base}</span>
-        <Sparkline values={coin.spark} change={coin.change} width={60} height={26} />
+        <Sparkline values={coin.spark} width={60} height={26} />
       </span>
       <span className="mt-2 block truncate font-mono text-[18px] font-semibold tabular-nums text-apple-text">{fmtMarketPrice(coin.price, coin.decimals)}</span>
       <span className="mt-0.5 block font-mono text-[12.5px] font-medium tabular-nums">{detail(coin)}</span>
@@ -31,8 +31,8 @@ const change = (c) => <span className={changeClass(c.change)}>{fmtChange(c.chang
 
 export default function ScreenerCards({ highlights, rsiPending, onOpen }) {
   const cards = [
-    { title: 'Top gainer, 24h', coin: highlights.gainer, empty: 'No coin is up', detail: change },
-    { title: 'Top loser, 24h', coin: highlights.loser, empty: 'No coin is down', detail: change },
+    { title: 'Top gainer today', coin: highlights.gainer, empty: 'No coin is up', detail: change },
+    { title: 'Top loser today', coin: highlights.loser, empty: 'No coin is down', detail: change },
     { title: 'Most traded, 24h', coin: highlights.traded, empty: 'No volume data', detail: (c) => <span className="text-apple-muted">{fmtVolume(c.volume)} volume</span> },
     { title: 'Lowest RSI, 4H', coin: highlights.rsi, empty: rsiPending ? 'Calculating RSI…' : 'No RSI data', detail: (c) => <span className="text-apple-muted">RSI {c.rsi.toFixed(1)}</span> },
   ];

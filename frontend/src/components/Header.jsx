@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { formatPrice, formatPercent, playRetroSound, isAudioEnabled, toggleAudio } from '../utils/formatters';
 import { Volume2, VolumeX, Zap, Sun, Moon, Compass, LogOut, User, ChevronDown, ShieldCheck, BellRing, Mail, Wallet, X } from 'lucide-react';
+import { dayChange, TODAY_HINT } from '../utils/dayChange';
 import NotificationBell from './NotificationBell';
 import AlgoSearchBar from './AlgoSearchBar';
 import { useAuth } from '../context/AuthContext';
@@ -53,7 +54,8 @@ export default function Header({
     if (next) playRetroSound('blip');
   };
 
-  const isPositive = (ticker?.change_24h_pct || 0) >= 0;
+  const change = dayChange(ticker);
+  const isPositive = (change || 0) >= 0;
   const streamLive = Boolean(status?.binance_ws_connected);
   const signalBackendAvailable = status?.signals_available !== false;
   const isLive = streamLive && signalBackendAvailable;
@@ -159,13 +161,14 @@ export default function Header({
             </div>
 
             <div
+              title={TODAY_HINT}
               className={`hidden lg:block text-xs font-medium px-2 py-0.5 rounded-full border tabular-nums ${
                 isPositive
                   ? 'text-apple-green bg-apple-green/10 border-apple-green/20'
                   : 'text-apple-red bg-apple-red/10 border-apple-red/20'
               }`}
             >
-              {formatPercent(ticker?.change_24h_pct || 0)}
+              {change == null ? '—' : formatPercent(change)}
             </div>
 
             <div className="hidden min-[1320px]:grid gap-y-px text-[11px] leading-[14px] text-apple-muted border-l border-black/10 dark:border-white/10 pl-3">

@@ -1,6 +1,7 @@
 import React, { memo } from 'react';
 import { ArrowDown, ArrowUp } from 'lucide-react';
 import { changeClass, fmtChange, fmtMarketPrice, fmtVolume } from '../../utils/markets';
+import { TODAY_HINT } from '../../utils/dayChange';
 import { CoinLogo, Sparkline, StarButton } from './parts';
 import { TIMEFRAMES, tfLabel } from './ScreenerConditions';
 import { defaultDir, nextSort, rsiZone, sameCoin } from './ScreenerLogic';
@@ -10,7 +11,7 @@ const ring = 'focus:outline-none focus-visible:ring-2 focus-visible:ring-apple-b
 const columns = ({ ema, rsiTf }) => [
   { key: 'base', label: 'Coin', left: true },
   { key: 'price', label: 'Price' },
-  { key: 'change', label: '24h change' },
+  { key: 'change', label: 'Today', title: TODAY_HINT },
   { key: 'high', label: '24h high', show: 'hidden min-[1320px]:table-cell' },
   { key: 'low', label: '24h low', show: 'hidden min-[1320px]:table-cell' },
   { key: 'volume', label: '24h volume' },
@@ -85,7 +86,7 @@ const TableRow = memo(function TableRow({ coin, favorite, onToggle, onOpen }) {
       <td className={`${td} hidden lg:table-cell ${changeClass(coin.btc7)}`}>{coin.btc7 == null ? '—' : fmtChange(coin.btc7).replace(/\d%$/, '%')}</td>
       <td className={td}><Trend trend={coin.trend} /></td>
       <td className={`${td} max-lg:pr-4 text-apple-text`}><RsiGauge rsi={coin.rsiShown} /></td>
-      <td className={`${td} ${SPARK_SHOW} !pr-4`}><span className="flex justify-end"><Sparkline values={coin.spark} change={coin.change} /></span></td>
+      <td className={`${td} ${SPARK_SHOW} !pr-4`}><span className="flex justify-end"><Sparkline values={coin.spark} /></span></td>
     </tr>
   );
 }, sameRow);
@@ -104,7 +105,7 @@ export function ScreenerTable({ rows, favorites, active, ema, rsiTf, onSort, onT
             return (
               <th key={c.key} scope="col" aria-sort={on ? (active.dir === 'asc' ? 'ascending' : 'descending') : 'none'}
                 className={`px-1 xl:px-1.5 py-1 ${c.left ? 'text-left' : 'text-right'} ${c.show || ''}`}>
-                <button type="button" onClick={() => onSort(nextSort(active, c.key))}
+                <button type="button" title={c.title} onClick={() => onSort(nextSort(active, c.key))}
                   className={`group inline-flex items-center gap-1 h-8 px-1.5 rounded-lg text-[12px] cursor-pointer hover:text-apple-text ${ring} ${on ? 'font-semibold text-apple-text' : 'font-medium text-apple-dim'}`}>
                   {!c.left && arrow}{c.label}{c.left && arrow}
                 </button>

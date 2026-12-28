@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { formatPrice, formatPercent, playRetroSound } from '../utils/formatters';
+import { dayChange } from '../utils/dayChange';
 import {
   ArrowRight,
   BarChart3,
@@ -149,7 +150,7 @@ export default function LandingPage({
   const visibleAlgos = showAll ? algos : algos.slice(0, 4);
   const sinceYear = (summary?.buy_and_hold?.start_date || '2020').slice(0, 4);
   const price = Number(ticker?.price) || 0;
-  const change = Number(ticker?.change_24h_pct) || 0;
+  const change = dayChange(ticker);
 
   const handleLaunch = (stratId = null) => {
     playRetroSound('select');
@@ -225,7 +226,7 @@ export default function LandingPage({
               <span className="text-apple-dim">BTC</span>
               <span className="font-mono font-bold text-apple-text tabular-nums">{price ? formatPrice(price) : '—'}</span>
               {price ? (
-                <span className={`text-[10px] font-semibold tabular-nums ${change >= 0 ? 'text-apple-green' : 'text-apple-red'}`}>{formatPercent(change)}</span>
+                <span className={`text-[10px] font-semibold tabular-nums ${change >= 0 ? 'text-apple-green' : 'text-apple-red'}`}>{change == null ? '' : formatPercent(change)}</span>
               ) : null}
             </div>
             <button

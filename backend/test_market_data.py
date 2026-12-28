@@ -17,6 +17,7 @@ import market_data as md
 
 NOW = 1_800_000_000 + 1800  # half past an hour (1.8e9 is a multiple of 3600, not of 4 h)
 HOUR = 3600
+DAY = 86400
 STEPS = md.INTERVALS
 
 
@@ -46,6 +47,8 @@ class FakeBinance:
         self.headers = {}
         self.revision = 0     # changes the running bar
         self.missing = set()  # hourly bars Binance does not have
+        self.day_open = {}    # symbol -> open of the running UTC day ("0.000" = not traded yet)
+        self.day_lag = 0      # Binance still answers with an earlier day
         self.delay = 0
         self.active = self.peak = 0
 
@@ -68,6 +71,13 @@ class FakeBinance:
         return [[t * 1000, "100", "200", "50", str(self.close(symbol, t)), "7.5", (t + step) * 1000 - 1, "1", 1, "1", "1", "0"]
                 for t in range(first, last + 1, step) if t not in self.missing]
 
+    def trading_day(self, q):
+        names = json.loads(q["symbols"])
+        assert 0 < len(names) <= 100 and q["type"] == "MINI"
+        start = int(self.now) // DAY * DAY
+        return [{"symbol": s, "openTime": (start - self.day_lag) * 1000,
+                 "openPrice": self.day_open.get(s, "88")} for s in names]
+
     async def __call__(self, request):
         path, q = request.url.path.removeprefix("/api/v3/"), dict(request.url.params)
         self.calls.append((request.url.host, path, q))
@@ -83,6 +93,7 @@ class FakeBinance:
         if path in self.fail or q.get("symbol") in self.fail:
             return httpx.Response(500)
         body = {"exchangeInfo": lambda: {"symbols": self.info}, "ticker/24hr": lambda: self.ticker,
+                "ticker/tradingDay": lambda: self.trading_day(q),
                 "klines": lambda: self.bars(q)}[path]()
         return httpx.Response(200, json=body, headers=self.headers)
 
@@ -251,8 +262,7 @@ def test_prices_survive_new_listings_and_garbage():
             ticker_row("NOHIGH", high="0", low="NaN", quote="NaN"), ticker_row("OTHER")]
     out = md.parse_prices(json.dumps(rows).encode(), frozenset(names))
     assert set(out) == {"OK", "NOOPEN", "NOHIGH"}
-    assert out["OK"].change == pytest.approx(10) and out["NOOPEN"].change == 0
-    assert out["NOHIGH"][2:] == (110, 110, 0)
+    assert out["NOHIGH"][1:] == (110, 110, 0)
     body = md.build_coins({n: md.Listing(n, 2) for n in names}, out, {}, 1.0, False, None)
     json.loads(gzip.decompress(body), parse_constant=lambda c: pytest.fail(c))
 
@@ -268,8 +278,9 @@ def test_coins_contract(fake, web):
     assert doc["stale"] is False and doc["as_of"] == int(web.svc.prices_at) and doc["rsi_as_of"] >= NOW
     assert doc["count"] == 3 and [c["symbol"] for c in doc["coins"]] == ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
     sol = doc["coins"][2]
+    before_midnight = fake.close("SOLUSDT", NOW // DAY * DAY - HOUR)
     assert {k: sol[k] for k in ("symbol", "base", "price", "change", "high", "low", "volume", "decimals")} == {
-        "symbol": "SOLUSDT", "base": "SOL", "price": 110, "change": 10, "high": 120, "low": 90,
+        "symbol": "SOLUSDT", "base": "SOL", "price": 110, "change": round((110 / before_midnight - 1) * 100, 2), "high": 120, "low": 90,
         "volume": 10 ** 7, "decimals": 2}
     assert set(sol) == {"symbol", "base", "price", "change", "high", "low", "volume", "decimals", "rsi", "spark"}
     assert len(sol["spark"]) == 24 and sol["spark"][-1] == 110
@@ -289,6 +300,67 @@ def test_coins_before_the_first_scan_and_for_a_new_listing(fake, web):
     assert by["SOLUSDT"]["rsi"] is None and len(by["SOLUSDT"]["spark"]) == 10
     assert by["ETHUSDT"]["rsi"] is None and by["ETHUSDT"]["spark"] is None
     assert by["BTCUSDT"]["rsi"] is not None
+
+
+# ------------------------------------------------------------- change today
+def changes(web):
+    return {c["base"]: c["change"] for c in web.get("/api/markets/coins").json()["coins"]}
+
+
+def test_change_counts_from_midnight_utc_before_any_scan(fake, web):
+    fake.day_open = {"BTCUSDT": "100", "ETHUSDT": "0.00000000"}  # ETH has not traded today
+    assert changes(web) == {"BTC": 10, "ETH": None, "SOL": 25}
+    fake.now += md.PRICE_TTL
+    changes(web)
+    assert fake.count("ticker/tradingDay") == 1  # once a day, not with every price refresh
+    fake.day_open["ETHUSDT"] = "220"
+    fake.now += md.DAY_RETRY
+    assert changes(web)["ETH"] == -50
+    assert json.loads(fake.calls[-1][2]["symbols"]) == ["ETHUSDT"]  # only the missing one is asked again
+
+
+def test_a_new_day_starts_over_and_never_uses_yesterdays_open(fake, web):
+    midnight = (NOW // DAY + 1) * DAY
+    fake.now = midnight - 20
+    assert changes(web)["BTC"] == 25
+    fake.now, fake.day_lag = midnight + 11, DAY  # Binance still sends the old day
+    assert changes(web) == {"BTC": None, "ETH": None, "SOL": None}
+    assert web.svc.day_open("BTCUSDT") is None
+    fake.now, fake.day_lag, fake.day_open = midnight + 45, 0, {"BTCUSDT": "110"}
+    assert changes(web)["BTC"] == 0 and web.svc.day_open("BTCUSDT") == 110
+
+
+def test_last_close_before_midnight_wins_once_it_has_settled(fake, web):
+    midnight = (NOW // DAY + 1) * DAY
+    fake.now = midnight - 100
+    web.portal.call(web.svc.scan)            # holds a 23:00 bar that is still running
+    fake.now = midnight + 1
+    assert web.svc.day_open("BTCUSDT") is None
+    changes(web)
+    assert web.svc.day_open("BTCUSDT") in (None, 88)
+    fake.now = midnight + 40
+    changes(web)
+    web.portal.call(web.svc.scan)
+    close = fake.close("BTCUSDT", midnight - HOUR)
+    assert web.svc.day_open("BTCUSDT") == close
+    assert changes(web)["BTC"] == round((110 / close - 1) * 100, 2)
+
+
+def test_missing_daily_opens_do_not_hide_the_prices(fake, web):
+    fake.fail.add("ticker/tradingDay")
+    doc = web.get("/api/markets/coins").json()
+    assert doc["count"] == 3 and all(c["change"] is None and c["price"] == 110 for c in doc["coins"])
+
+
+def test_daily_opens_are_read_in_batches():
+    fake = FakeBinance([f"C{i}USDT" for i in range(250)])
+    svc = service(fake)
+
+    async def go():
+        await svc.coins()
+        await svc.stop()
+    asyncio.run(go())
+    assert fake.count("ticker/tradingDay") == 3 and len(svc.day_opens) == 250
 
 
 def test_plain_body_for_clients_without_gzip(web):

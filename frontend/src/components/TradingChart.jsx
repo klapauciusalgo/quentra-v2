@@ -10,6 +10,7 @@ import {
   createSeriesMarkers 
 } from 'lightweight-charts';
 import { formatPrice, formatPercent, playRetroSound } from '../utils/formatters';
+import { dayChange, TODAY_HINT } from '../utils/dayChange';
 import { formatUtcPlus7Tick, formatUtcPlus7Time, formatTradeTimeWib } from '../utils/chartTime';
 import { getProcessedMarkers } from '../utils/chartMarkers';
 import { sortTradesByLifecycle, tradeLifecycleTimestamp } from '../utils/tradeTimeline';
@@ -1326,13 +1327,13 @@ export default function TradingChart({
                   : (liveTicker?.price || (candles.length > 0 ? candles[candles.length - 1].close : (symbol === 'ETHUSDT' ? 2645.20 : 77379.6)))
               )}
             </span>
-            {liveTicker?.change_24h_pct !== undefined && (!liveTicker.symbol || liveTicker.symbol === symbol) && (
-              <span className={`text-[11px] font-semibold px-2 py-0.5 rounded-full border tabular-nums ${
-                (liveTicker.change_24h_pct || 0) >= 0
+            {liveTicker?.symbol === symbol && dayChange(liveTicker) != null && (
+              <span title={TODAY_HINT} className={`text-[11px] font-semibold px-2 py-0.5 rounded-full border tabular-nums ${
+                dayChange(liveTicker) >= 0
                   ? 'text-apple-green bg-apple-green/10 border-apple-green/20'
                   : 'text-apple-red bg-apple-red/10 border-apple-red/20'
               }`}>
-                {formatPercent(liveTicker.change_24h_pct || 0)}
+                {formatPercent(dayChange(liveTicker))}
               </span>
             )}
           </div>

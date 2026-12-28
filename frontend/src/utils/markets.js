@@ -140,7 +140,7 @@ export function movingAverage(candles, period) {
   return out;
 }
 
-/** 24h figures moved along with a newer live price, so the header and the chart never disagree. */
+/** Today's change and the 24h range moved along with a newer live price, so the header and the chart never disagree. */
 export function withLivePrice(coin, livePrice) {
   if (!coin || !isNum(livePrice) || livePrice <= 0) return coin;
   const open = isNum(coin.change) && coin.change > -100 ? coin.price / (1 + coin.change / 100) : null;

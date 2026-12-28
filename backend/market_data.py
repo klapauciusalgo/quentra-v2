@@ -1,8 +1,11 @@
 """Market data for the Markets and Screener pages (public, read-only, Binance spot).
 
-GET /api/markets/coins    every crypto USDT pair: price, 24h change/high/low/volume, RSI 14 (4H), 24h sparkline;
+GET /api/markets/coins    every crypto USDT pair: price, change today, 24h high/low/volume, RSI 14 (4H), 24h sparkline;
                           with signals=1 also EMA 25/50/111 and RSI on 30m, 1h, 4h, 1d, 1w and 7/30 day changes
 GET /api/markets/klines   candles of one coin, paged backwards with end_time
+
+"Today" starts at 00:00 UTC (07:00 in Jakarta), when Binance opens the daily candle; the change is
+measured from the close before it, as TradingView does.
 
 Prices are fetched on demand and shared for a few seconds. RSI and sparklines come from a
 background scan that keeps the last 31 days of hourly closes per coin in memory and derives
@@ -48,6 +51,9 @@ UNIVERSE_TTL = 6 * 3600
 UNIVERSE_RETRY = 300
 PRICE_TTL = 8
 PRICE_STALE_AFTER = 60
+DAY = 86400
+DAY_RETRY = 30               # seconds between tries for daily opens that are still missing
+DAY_BATCH = 100              # symbols per tradingDay request (Binance maximum; 200 weight)
 FAILURE_COOLDOWN = 5         # do not hammer a failing upstream
 MAX_WAIT_WITH_OLD_DATA = 3   # seconds a request waits for a refresh when older data can be served
 
@@ -260,7 +266,6 @@ def parse_universe(raw: bytes) -> dict[str, Listing]:
 
 class PriceRow(NamedTuple):
     price: float
-    change: float
     high: float
     low: float
     volume: float
@@ -277,15 +282,24 @@ def parse_prices(raw: bytes, symbols: frozenset) -> dict[str, PriceRow]:
         price = _price(obj.get("lastPrice"))
         if price is None:
             return
-        opened = _price(obj.get("openPrice"))
-        change = _num((price / opened - 1) * 100) if opened else None
-        rows[symbol] = PriceRow(price, change or 0.0, _price(obj.get("highPrice")) or price,
+        rows[symbol] = PriceRow(price, _price(obj.get("highPrice")) or price,
                                 _price(obj.get("lowPrice")) or price, max(_num(obj.get("quoteVolume")) or 0.0, 0.0))
 
     doc = json.loads(raw, object_hook=reduce)
     if not isinstance(doc, list) or not rows:
         raise ValueError("no prices")
     return rows
+
+
+def parse_day_opens(raw: bytes, day: int) -> dict[str, float]:
+    """{symbol: open} of the UTC day `day` (days since the epoch). Rows of another day, which
+    Binance may still send right after midnight, and coins not traded yet are left out."""
+    out = {}
+    for row in json.loads(raw):
+        opened = _price(row["openPrice"])
+        if opened is not None and int(row["openTime"]) == day * DAY * 1000:
+            out[row["symbol"]] = opened
+    return out
 
 
 def parse_hourly(raw: bytes) -> list[tuple[int, float]]:
@@ -374,6 +388,17 @@ def live_indicators(scan: CoinScan, price: float, price_time: float) -> tuple[Op
     return rsi_value(state), spark
 
 
+def day_reference(scan: Optional[CoinScan], opens: dict[str, float], symbol: str, day: int) -> Optional[float]:
+    """The price today's change is measured from: the last close before 00:00 UTC, once a scan
+    after midnight has settled it, else today's open."""
+    first = day * 24
+    if scan is not None and scan.hours[-1] >= first:
+        i = bisect_right(scan.hours, first - 1) - 1
+        if i >= 0 and scan.hours[i] == first - 1:
+            return scan.closes[i]
+    return opens.get(symbol)
+
+
 def change_since(scan: CoinScan, price: float, price_time: float, days: int) -> Optional[float]:
     """Change in % against the price `days` ago; None for a coin that was not trading then."""
     target = int((price_time - days * 86400) // HOUR) - 1  # the last hour that had closed by then
@@ -398,8 +423,8 @@ def _pack(doc: dict) -> bytes:
 
 def build_coins(universe: dict, prices: dict[str, PriceRow], scans: dict[str, CoinScan], as_of: float,
                 stale: bool, rsi_as_of: Optional[float], frames: Optional[dict] = None,
-                signals_as_of: Optional[float] = None) -> bytes:
-    """`frames` ({symbol: {timeframe: Frame}}) adds the Screener's signals."""
+                signals_as_of: Optional[float] = None, opens: Optional[dict] = None) -> bytes:
+    """`opens`: today's opening prices; without one, `change` is null rather than a guess. `frames` ({symbol: {timeframe: Frame}}) adds the Screener's signals."""
     coins = []
     loaded = 0
     for symbol, row in sorted(prices.items(), key=lambda kv: (-kv[1].volume, kv[0])):
@@ -407,9 +432,10 @@ def build_coins(universe: dict, prices: dict[str, PriceRow], scans: dict[str, Co
             continue
         base, decimals = universe[symbol]
         scan = scans.get(symbol)
+        since = day_reference(scan, opens or {}, symbol, int(as_of // DAY))
         rsi, spark = live_indicators(scan, row.price, as_of) if scan else (None, [])
         coin = {
-            "symbol": symbol, "base": base, "price": round(row.price, decimals), "change": round(row.change, 2),
+            "symbol": symbol, "base": base, "price": round(row.price, decimals), "change": None if since is None else round((row.price / since - 1) * 100, 2),
             "high": round(row.high, decimals), "low": round(row.low, decimals),
             "volume": round(row.volume) if row.volume >= 1000 else round(row.volume, 2), "decimals": decimals,
             "rsi": None if rsi is None else round(rsi, 1),
@@ -457,6 +483,9 @@ class MarketData:
         self._universe_due = 0.0
         self.prices: dict[str, PriceRow] = {}
         self.prices_at = 0.0
+        self.day = 0                          # UTC day of day_opens
+        self.day_opens: dict[str, float] = {}
+        self._day_tried = 0.0
         self._coins: dict[bool, tuple[Any, bytes]] = {}  # by "with signals": (key, body)
         self.pages: OrderedDict[tuple, Page] = OrderedDict()
 
@@ -557,17 +586,51 @@ class MarketData:
             raise UpstreamError("prices unavailable")
         await self._join(self._flight("prices", self._load_prices), bool(self.prices))
 
+    # ---- start of the day
+    def _opens_missing(self) -> list[str]:
+        if self.day != int(self.now() // DAY):
+            return list(self.universe)
+        return [s for s in self.universe if s not in self.day_opens]
+
+    async def _load_day(self) -> None:
+        day = int(self.now() // DAY)
+        self._day_tried = self.now()
+        symbols = self._opens_missing()
+        try:
+            for i in range(0, len(symbols), DAY_BATCH):
+                names = json.dumps(symbols[i:i + DAY_BATCH], separators=(",", ":"))
+                got = await self._fetch("ticker/tradingDay", {"symbols": names, "type": "MINI"}, parse_day_opens, day)
+                if got:
+                    self.day_opens = {**(self.day_opens if self.day == day else {}), **got}
+                    self.day = day
+        except UpstreamRejected:  # one delisted coin fails the whole request: read the list again
+            self._universe_due = 0.0
+        except UpstreamError as exc:
+            logger.warning("Daily opens not loaded: %s", exc)
+
+    async def ensure_day(self) -> None:
+        """Never raises for upstream trouble: a change can be missing, the prices still show."""
+        if self.now() - self._day_tried >= DAY_RETRY and self._opens_missing():
+            await self._join(self._flight("day", self._load_day), True)
+
+    def day_open(self, symbol: str) -> Optional[float]:
+        """Reference price for today's change of `symbol`, or None while it is not known."""
+        day = int(self.now() // DAY)
+        return day_reference(self.scans.get(symbol), self.day_opens if self.day == day else {}, symbol, day)
+
     async def coins(self, signals: bool = False) -> bytes:
         self.last_read = self.now()
         await self.ensure_prices()
+        await self.ensure_day()
+        opens = self.day_opens if self.day == int(self.prices_at // DAY) else {}
         stale = self.now() - self.prices_at > PRICE_STALE_AFTER
-        key = (self.prices_at, stale, self.rsi_as_of, self.signals_as_of if signals else None)
+        key = (self.prices_at, stale, self.rsi_as_of, self.signals_as_of if signals else None, self.day, len(opens))
         cached = self._coins.get(signals)
         if cached is None or cached[0] != key:
             async def build() -> bytes:
                 frames = {s: dict(own) for s, own in self.frames.items()} if signals else None
                 body = await self._run(build_coins, self.universe, self.prices, dict(self.scans), key[0], stale,
-                                       key[2], frames, key[3])
+                                       key[2], frames, key[3], opens)
                 self._coins[signals] = (key, body)
                 return body
             return await asyncio.shield(self._flight(("coins", signals, key), build))
@@ -760,8 +823,10 @@ class MarketData:
         return min(self._scan_started + SCAN_ACTIVE_EVERY, close)
 
     async def run_forever(self) -> None:
+        await self._watch_day()
         await self.sleep(SCAN_START_DELAY)
         while True:
+            await self._watch_day()
             wait = self.scan_due() - self.now()
             if wait > 0:
                 await self.sleep(min(wait, SCAN_TICK))
@@ -771,6 +836,14 @@ class MarketData:
             except Exception:
                 self._scan_due_at = self.now() + SCAN_RETRY
                 logger.exception("Market scan failed")
+
+    async def _watch_day(self) -> None:
+        """Keep the start of the day known for the BTC/ETH ticker, also when nobody reads /coins."""
+        try:
+            await self.ensure_universe()
+            await self.ensure_day()
+        except UpstreamError:
+            pass  # logged where it happened; the next tick tries again
 
     def memory_bytes(self) -> int:
         """Bytes held by the hourly closes and the cached pages."""

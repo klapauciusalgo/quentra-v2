@@ -19,7 +19,7 @@ export const NATURAL_SORT = {
 
 export const SORT_OPTIONS = [
   { key: 'volume', label: '24h volume' },
-  { key: 'change', label: '24h change' },
+  { key: 'change', label: 'Change today' },
   { key: 'rsi', label: 'RSI 14' },
   { key: 'trendScore', label: 'Trend' },
   { key: 'btc7', label: '7D vs BTC' },
@@ -88,8 +88,8 @@ export function emptyState({ filter, query, rsiPending, screen = null, loading =
   }
   switch (filter) {
     case 'favorites': return { title: 'No favorites yet', text: 'Tap the star next to a coin to keep it here.', action: 'all' };
-    case 'gainers': return { title: 'No gainers right now', text: 'No coin is up over the last 24 hours.', action: 'all' };
-    case 'losers': return { title: 'No losers right now', text: 'No coin is down over the last 24 hours.', action: 'all' };
+    case 'gainers': return { title: 'No gainers right now', text: 'No coin is up today.', action: 'all' };
+    case 'losers': return { title: 'No losers right now', text: 'No coin is down today.', action: 'all' };
     case 'oversold':
     case 'overbought':
       if (rsiPending) return { title: 'RSI is still being calculated', text: 'This list fills in by itself in a few minutes.', action: 'all' };

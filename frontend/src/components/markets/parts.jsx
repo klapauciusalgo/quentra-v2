@@ -50,9 +50,11 @@ export function FilterTabs({ value, onChange, options, label }) {
   );
 }
 
-export function Sparkline({ values, change, width = 96, height = 30 }) {
+/** Coloured by its own direction: it covers 24 hours, the change column only today. */
+export function Sparkline({ values, width = 96, height = 30 }) {
   const points = sparkPoints(values, width, height);
   if (!points) return <span className="text-apple-dim">—</span>;
+  const change = values.at(-1) - values[0];
   return (
     <svg width={width} height={height} viewBox={`0 0 ${width} ${height}`} aria-hidden="true"
       className={`block shrink-0 ${change > 0 ? 'text-apple-green' : change < 0 ? 'text-apple-red' : 'text-apple-muted'}`}>

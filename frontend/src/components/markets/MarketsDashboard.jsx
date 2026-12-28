@@ -4,6 +4,7 @@ import { tint } from '../portfolio/ui';
 import {
   MARKET_TIMEFRAMES, changeClass, filterCoins, fmtChange, fmtMarketPrice, fmtVolume, guessDecimals, searchCoins, withLivePrice,
 } from '../../utils/markets';
+import { TODAY_HINT } from '../../utils/dayChange';
 import { CoinLogo, FilterTabs, LiveBadge, SearchBox, StarButton } from './parts';
 import { MARKET_TOKENS } from './ScreenerTokens';
 import { useFavorites, useMarketCoins } from './useMarkets';
@@ -57,7 +58,7 @@ function CoinList({ coins, count, delayed, error, onRetry, favorites, selected, 
 
   const empty = q.trim() ? `No USDT pair matches “${q.trim()}”.`
     : filter === 'favorites' ? 'No favorites yet. Open a coin and tap the star to add it.'
-    : `No ${filter === 'losers' ? 'coins are down' : 'coins are up'} in the last 24 hours.`;
+    : `No ${filter === 'losers' ? 'coins are down' : 'coins are up'} today.`;
   const onKeyDown = (e) => {
     if (e.key === 'Enter' && query.trim()) {
       const first = searchCoins(filterCoins(coins || [], 'all'), query)[0];
@@ -79,7 +80,7 @@ function CoinList({ coins, count, delayed, error, onRetry, favorites, selected, 
         <SearchBox value={query} onChange={setQuery} count={count} onKeyDown={onKeyDown} />
         <FilterTabs label="Filter coins" value={q.trim() ? null : filter} onChange={(v) => { setQuery(''); setFilter(v); }} options={LIST_FILTERS} />
       </div>
-      <div className="flex justify-between px-[18px] pb-1.5 text-[11px] text-apple-muted"><span>Coin / 24h volume</span><span>Price / 24h</span></div>
+      <div className="flex justify-between px-[18px] pb-1.5 text-[11px] text-apple-muted"><span>Coin / 24h volume</span><span title={TODAY_HINT}>Price / Today</span></div>
       {coins && delayed && <p role="status" className="px-[18px] pb-1.5 text-[11px] text-apple-orange">Prices are delayed. Retrying…</p>}
       <div ref={scroller} onKeyDown={onListKey} className="flex-1 min-h-0 overflow-y-auto overscroll-contain px-2 pb-2.5"
         onScroll={(e) => { const el = e.currentTarget; if (shown < rows.length && el.scrollHeight - el.scrollTop - el.clientHeight < 400) setShown((n) => n + PAGE); }}>
@@ -184,7 +185,7 @@ export default function MarketsDashboard({ symbol, onSelectSymbol, isDark }) {
           <StarButton symbol={symbol} base={base} active={favorites.has(symbol)} onToggle={toggleFavorite} />
           <div className="ml-auto sm:ml-0 flex flex-col items-end sm:flex-row sm:items-baseline sm:gap-2.5 font-mono tabular-nums">
             <span className="text-[18px] sm:text-[21px] leading-tight font-semibold text-apple-text">{fmtMarketPrice(price, decimals)}</span>
-            {coin && <span className={`text-[12.5px] sm:text-[13px] font-medium ${changeClass(coin.change)}`}>{fmtChange(coin.change)}<span className="sr-only"> in 24 hours</span></span>}
+            {coin && <span className={`text-[12.5px] sm:text-[13px] font-medium ${changeClass(coin.change)}`}>{fmtChange(coin.change)}<span title={TODAY_HINT} className="ml-1 font-sans text-[11px] font-normal text-apple-muted">today</span></span>}
           </div>
           <dl className="w-full md:w-auto md:ml-auto flex justify-between md:gap-6">
             <Stat label="24h high" value={fmtMarketPrice(coin?.high, decimals)} />
