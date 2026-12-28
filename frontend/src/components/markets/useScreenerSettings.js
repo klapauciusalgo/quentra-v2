@@ -1,18 +1,26 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { STORAGE_KEY, parseSettings } from './ScreenerConditions';
+import { marketPrefs } from './marketPrefsStore';
 
-const load = () => {
+const read = () => {
   let raw = null;
   try { raw = localStorage.getItem(STORAGE_KEY); } catch { /* storage blocked */ }
   return parseSettings(raw);
 };
 
-/** The user's conditions, chosen EMA and saved filters, kept on this device. [settings, update(patch)] */
+/** Conditions and EMA (kept on this device) plus the account's saved filters. [settings, update(patch)] */
 export function useScreenerSettings() {
-  const [settings, setSettings] = useState(load);
+  const { saved } = useSyncExternalStore(marketPrefs.subscribe, marketPrefs.snapshot);
+  const [draft, setDraft] = useState(read);
   useEffect(() => {
-    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(settings)); } catch { /* storage blocked */ }
-  }, [settings]);
-  const update = useCallback((patch) => setSettings((s) => ({ ...s, ...(typeof patch === 'function' ? patch(s) : patch) })), []);
+    // The stored `saved` belongs to marketPrefs: keep what is there.
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...draft, saved: read().saved })); } catch { /* storage blocked */ }
+  }, [draft]);
+  const settings = useMemo(() => ({ ...draft, saved }), [draft, saved]);
+  const update = useCallback((patch) => {
+    const { saved: nextSaved, ...rest } = patch;
+    if (nextSaved) marketPrefs.setSaved(nextSaved);
+    if (Object.keys(rest).length) setDraft((s) => ({ ...s, ...rest }));
+  }, []);
   return [settings, update];
 }

@@ -7,7 +7,7 @@ export const EMA_PERIODS = [25, 50, 111];
 export const TIMEFRAMES = MARKET_TIMEFRAMES.map((t) => t.id);
 export const DEFAULT_RSI_TF = '4h';
 export const MAX_CONDITIONS = 12;
-export const MAX_SAVED = 20;
+export const MAX_SAVED = 50;
 export const STORAGE_KEY = 'quentra_screener_filters';
 export const WITHIN = [1, 3, 5, 10, 20];
 export const DAYS = [7, 30];

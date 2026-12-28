@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from 'react';
 import { API_BASE } from '../../config';
-import { FAVORITES_KEY, parseFavorites } from '../../utils/markets';
+import { marketPrefs } from './marketPrefsStore';
 
 const REFRESH_MS = 10_000;
 
@@ -40,33 +40,10 @@ export function useMarketCoins({ signals = false } = {}) {
   return { ...state, reload };
 }
 
-// Favorites are shared by both tabs and kept on this device.
-const listeners = new Set();
-let favorites = null;
-const read = () => {
-  if (!favorites) {
-    let raw = null;
-    try { raw = localStorage.getItem(FAVORITES_KEY); } catch { /* storage blocked */ }
-    favorites = parseFavorites(raw);
-  }
-  return favorites;
-};
-const subscribe = (fn) => {
-  listeners.add(fn);
-  const onStorage = (e) => { if (e.key === FAVORITES_KEY) { favorites = null; fn(); } };
-  window.addEventListener('storage', onStorage);
-  return () => { listeners.delete(fn); window.removeEventListener('storage', onStorage); };
-};
-
-/** [Set of favorite symbols, toggle(symbol)] */
+/** [Set of favorite symbols, toggle(symbol)], shared by both tabs and kept with the account. */
 export function useFavorites() {
-  const value = useSyncExternalStore(subscribe, read);
-  const toggle = useCallback((symbol) => {
-    const next = new Set(read());
-    if (!next.delete(symbol)) next.add(symbol);
-    favorites = next;
-    try { localStorage.setItem(FAVORITES_KEY, JSON.stringify([...next])); } catch { /* storage blocked */ }
-    listeners.forEach((fn) => fn());
-  }, []);
+  const { favorites } = useSyncExternalStore(marketPrefs.subscribe, marketPrefs.snapshot);
+  const value = useMemo(() => new Set(favorites), [favorites]);
+  const toggle = useCallback((symbol) => marketPrefs.toggleFavorite(symbol), []);
   return [value, toggle];
 }

@@ -55,10 +55,11 @@ LEGACY_COOKIE_PATH = "/api/wallet"  # sessions issued before the terminal-wide l
 # (requests, seconds) per client IP
 RATE_LIMITS = {"challenge": (20, 60), "verify": (10, 60), "agent": (10, 60), "portfolio": (60, 60),
                "trade": (60, 60), "link": (10, 60), "push": (30, 60), "widget": (60, 60),
-               "email": (5, 60), "email_verify": (10, 60)}
+               "email": (5, 60), "email_verify": (10, 60), "markets": (120, 60)}
 PENDING_TTL_S = 15 * 60
-# What a linked phone or an email session may change: its own notifications, and signing out.
-_LINKED_WRITES = ("/api/wallet/push", "/api/wallet/logout-all")
+# What a linked phone or an email session may change: its own notifications, favorite coins
+# and Screener filters, and signing out.
+_LINKED_WRITES = ("/api/wallet/push", "/api/wallet/markets", "/api/wallet/logout-all")
 _HEX_SIG = re.compile(r"^0x[0-9a-fA-F]{130}$")
 
 router = APIRouter(prefix="/api/wallet", tags=["wallet"])
@@ -180,7 +181,7 @@ def session_scope(request: Request) -> Optional[str]:
 
 def require_session(request: Request) -> str:
     """Signed-in wallet, or 401. Only a session signed with the wallet may change things: linked
-    phones and email sessions are refused every write except their notifications. An email account
+    phones and email sessions are refused every write except _LINKED_WRITES. An email account
     without a wallet reaches nothing but those (and gets its id): deny by default, for all routers."""
     require_same_origin(request)
     session = store().session(session_token(request))

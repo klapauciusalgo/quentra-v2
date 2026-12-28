@@ -554,6 +554,9 @@ from wallet_api import router as wallet_router
 app.include_router(wallet_router)
 import email_login
 app.include_router(email_login.router)
+# Favorite coins and saved Screener filters of the signed-in account.
+import market_prefs
+app.include_router(market_prefs.router)
 from execution_api import router as execution_router
 app.include_router(execution_router)
 from position_api import router as position_router

@@ -132,6 +132,10 @@ class WalletStore:
         except OSError:
             pass
 
+    @property
+    def path(self) -> Path:
+        return self._db_path
+
     def _conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self._db_path, timeout=10)
         conn.row_factory = sqlite3.Row

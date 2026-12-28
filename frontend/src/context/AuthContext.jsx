@@ -3,6 +3,7 @@ import {
   walletMe, walletLogout, walletLogoutAll, signInWithWallet, redeemLink as redeemLinkCode, fetchPush, savePushDevice,
   verifyEmailCode, removeEmail as removeEmailLink,
 } from '../utils/walletApi';
+import { marketPrefs } from '../components/markets/marketPrefsStore';
 import { codeFromHash, disablePush, syncPush } from '../utils/pwa';
 import { getProvider, onWalletsChanged, providerFor, setPreferredWallet, shortAddress, startWalletDiscovery } from '../utils/wallet';
 
@@ -211,6 +212,9 @@ export function AuthProvider({ children }) {
   useEffect(() => {
     if (signedInAs) syncPush(async () => (await fetchPush()).public_key, savePushDevice).catch(() => {});
   }, [signedInAs]);
+
+  // Favorites and saved Screener filters follow the account; without one they stay in this browser.
+  useEffect(() => { if (!isLoading) marketPrefs.setOwner(signedInAs); }, [isLoading, signedInAs]);
 
   const openAuthModal = useCallback((target = '/app') => {
     setAuthRedirectTarget(target);

@@ -3,10 +3,11 @@ import { requestAccount, currentChainId, personalSign, signTypedData } from './w
 
 // The wallet session is an httpOnly, SameSite=Strict cookie scoped to
 // /api/wallet, so these calls must be same-origin with credentials included.
-async function call(path, { method = 'GET', body } = {}) {
+async function call(path, { method = 'GET', body, keepalive = false } = {}) {
   const res = await fetch(`${API_BASE}/api/wallet${path}`, {
     method,
     credentials: 'include',
+    keepalive,
     cache: 'no-store',
     headers: body ? { 'Content-Type': 'application/json' } : undefined,
     body: body ? JSON.stringify(body) : undefined,
@@ -89,6 +90,11 @@ export const removePushDevice = (id) => call(`/push/devices/${id}`, { method: 'D
 export const savePushPrefs = (body) => call('/push/prefs', { method: 'PUT', body });
 export const sendPushTest = (endpoint) => call('/push/test', { method: 'POST', body: { endpoint } });
 export const fetchOrderActivity = () => call('/push/activity');
+
+// Favorite coins and saved Screener filters of the account. `keepalive`: a click right before closing the page still counts.
+export const fetchMarketPrefs = () => call('/markets');
+export const changeMarketPrefs = (body) => call('/markets', { method: 'POST', body, keepalive: true });
+export const importMarketPrefs = (body) => call('/markets/import', { method: 'POST', body });
 
 // Phone linking: a signed-in browser shows a single-use code, the phone redeems it (view-only).
 export const startLink = () => call('/link/start', { method: 'POST' });

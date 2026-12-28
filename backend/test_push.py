@@ -370,7 +370,7 @@ def test_every_wallet_write_route_refuses_a_linked_phone(env, api):
     import main
     phone = TestClient(main.app, base_url="https://quentra.test")
     phone.cookies.set("quentra_wallet", env.wallets.create_session(ADDR, scope="linked"), domain="quentra.test", path="/api")
-    allowed = ("/api/wallet/push", "/api/wallet/logout", "/api/wallet/challenge", "/api/wallet/verify", "/api/wallet/link/redeem")
+    allowed = ("/api/wallet/push", "/api/wallet/markets", "/api/wallet/logout", "/api/wallet/challenge", "/api/wallet/verify", "/api/wallet/link/redeem")
     checked = 0
     for route in wallet_routes(main.app):
         for method in route.methods - {"GET", "HEAD", "OPTIONS"}:
