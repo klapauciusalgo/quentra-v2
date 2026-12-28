@@ -152,6 +152,10 @@ export default function MarketsDashboard({ symbol, onSelectSymbol, isDark }) {
   const decimals = listed?.decimals ?? guessDecimals(price);
   const label = MARKET_TIMEFRAMES.find((t) => t.id === interval).label;
 
+  // The remembered coin can have left the list (delisted, or no longer offered): show BTC instead.
+  const gone = Boolean(data?.coins.length) && !data.stale && !listed && symbol !== 'BTCUSDT';
+  useEffect(() => { if (gone) onSelectSymbol('BTCUSDT'); }, [gone, onSelectSymbol]);
+
   const pick = useCallback((s) => { setPicking(false); onSelectSymbol(s); }, [onSelectSymbol]);
   const chooseInterval = (id) => { setInterval(id); try { localStorage.setItem(INTERVAL_KEY, id); } catch { /* storage blocked */ } };
   const toggleAverage = (n) => setAverages((prev) => { const next = new Set(prev); if (!next.delete(n)) next.add(n); return next; });

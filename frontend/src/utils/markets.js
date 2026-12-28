@@ -115,6 +115,19 @@ export function parseKlineMessage(raw) {
   }
 }
 
+/** Close of candle `i` against the close before it: { pct, diff }, or null for the first candle. */
+export function candleChange(candles, i) {
+  const close = candles[i]?.close, before = candles[i - 1]?.close;
+  return isNum(close) && isNum(before) && before > 0 ? { pct: (close / before - 1) * 100, diff: close - before } : null;
+}
+
+/** "+$203.10" / "−$0.00012" */
+export function fmtPriceDiff(v, decimals = 2) {
+  if (!isNum(v)) return '—';
+  const text = fmtMarketPrice(Math.abs(v), decimals);
+  return `${/[1-9]/.test(text) ? (v > 0 ? '+' : '−') : ''}${text}`;
+}
+
 /** Simple moving average of the closes, aligned to the candles. */
 export function movingAverage(candles, period) {
   const out = [];

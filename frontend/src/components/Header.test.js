@@ -15,3 +15,9 @@ function getHeaderInnerClassName() {
 test('header does not clip the notification flyout vertically', () => {
   assert.doesNotMatch(getHeaderInnerClassName(), /overflow-hidden/);
 });
+
+test('narrow headers hide details instead of letting them overlap', () => {
+  assert.match(headerSource, /hidden min-\[900px\]:flex shrink-0 whitespace-nowrap/); // the price box is never squeezed
+  assert.match(headerSource, /hidden min-\[1320px\]:grid/); // 24h high and low
+  assert.match(headerSource, /aria-label="Overview"/); // icon only below 1440 px
+});

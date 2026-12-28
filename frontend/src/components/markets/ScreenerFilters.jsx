@@ -170,11 +170,7 @@ export function FilterBuilder({ id, settings, update, coins, btc, total, onDone 
         ))}
       </div>
 
-      <div className="mt-3.5 pt-2.5 border-t border-apple-border flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-        <label className="inline-flex items-center gap-2 min-h-[44px] sm:min-h-[36px] text-[13px] text-apple-text cursor-pointer">
-          <input type="checkbox" checked={settings.hideStocks} onChange={(e) => update({ hideStocks: e.target.checked })} className={`w-4 h-4 accent-[#0071E3] dark:[color-scheme:dark] cursor-pointer ${ring}`} />
-          Hide tokenized stocks
-        </label>
+      <div className="mt-3.5 pt-2.5 border-t border-apple-border flex flex-wrap items-center justify-end gap-x-3 gap-y-1">
         {naming == null ? (
           <div className="flex flex-wrap items-center gap-1 max-sm:w-full max-sm:justify-between">
             {conditions.length > 0 && <button type="button" onClick={() => { setConditions([]); addRef.current?.focus(); }} className={textButton}>Clear all</button>}

@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { guessDecimals, movingAverage, withLivePrice } from '../utils/markets.js';
+import { guessDecimals, movingAverage, withLivePrice, candleChange, fmtPriceDiff } from '../utils/markets.js';
 import { parseAppLink } from '../utils/pwa.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -70,4 +70,24 @@ test('decimals for a price without a known tick size', () => {
   assert.equal(guessDecimals(0.1219), 4);
   assert.equal(guessDecimals(0.00000378), 8);
   assert.equal(guessDecimals(null), 2);
+});
+
+test('candle change is measured against the close before it, not its own open', () => {
+  const c = [{ open: 90, close: 100 }, { open: 120, close: 110 }, { open: 100, close: 99 }, { open: 99, close: 99 }];
+  assert.equal(candleChange(c, 0), null);
+  assert.equal(candleChange(c, 1).pct.toFixed(6), '10.000000'); // a falling candle can still close higher
+  assert.equal(candleChange(c, 1).diff, 10);
+  assert.equal(candleChange(c, 2).pct.toFixed(6), '-10.000000');
+  assert.deepEqual(candleChange(c, 3), { pct: 0, diff: 0 });
+  assert.equal(candleChange([], 0), null);
+  assert.equal(candleChange(c, 9), null);
+});
+
+test('price difference keeps the decimals of the pair', () => {
+  assert.equal(fmtPriceDiff(203.1), '+$203.10');
+  assert.equal(fmtPriceDiff(-1203.456), '−$1,203.46');
+  assert.equal(fmtPriceDiff(-0.00000012, 8), '−$0.00000012');
+  assert.equal(fmtPriceDiff(0), '$0.00');
+  assert.equal(fmtPriceDiff(-0.001), '$0.00');
+  assert.equal(fmtPriceDiff(null), '—');
 });

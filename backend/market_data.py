@@ -1,6 +1,6 @@
 """Market data for the Markets and Screener pages (public, read-only, Binance spot).
 
-GET /api/markets/coins    every USDT pair: price, 24h change/high/low/volume, RSI 14 (4H), 24h sparkline;
+GET /api/markets/coins    every crypto USDT pair: price, 24h change/high/low/volume, RSI 14 (4H), 24h sparkline;
                           with signals=1 also EMA 25/50/111 and RSI on 30m, 1h, 4h, 1d, 1w and 7/30 day changes
 GET /api/markets/klines   candles of one coin, paged backwards with end_time
 
@@ -219,12 +219,12 @@ def tick_decimals(tick: Any) -> int:
 class Listing(NamedTuple):
     base: str
     decimals: int
-    stock: bool = False  # a tokenized share or fund, e.g. NVDAB
 
 
 def is_stock(base: str, band: Optional[tuple]) -> bool:
-    """Binance has no field for tokenized stocks. They end in B and trade in a narrower price band
-    than coins (0.8-1.2 instead of 0.5-2), which leaves out BNB, ARB and SHIB."""
+    """Tokenized shares and funds (NVDAB, SOXLB), which the lists leave out. Binance has no field
+    for them: they end in B and trade in a narrower price band than coins (0.8-1.2 instead of
+    0.5-2), so BNB, ARB and SHIB stay."""
     return len(base) > 1 and base.endswith("B") and band == (0.8, 1.2)
 
 
@@ -251,8 +251,8 @@ def parse_universe(raw: bytes) -> dict[str, Listing]:
             continue
         symbol, base, quote, status, spot, tick, band = row
         if (quote == "USDT" and status == "TRADING" and spot and base not in EXCLUDED_BASES
-                and isinstance(symbol, str) and SYMBOL_RE.fullmatch(symbol)):
-            out[symbol] = Listing(base, tick_decimals(tick), is_stock(base, band))
+                and isinstance(symbol, str) and SYMBOL_RE.fullmatch(symbol) and not is_stock(base, band)):
+            out[symbol] = Listing(base, tick_decimals(tick))
     if not out:
         raise ValueError("no tradable symbols")
     return out
@@ -405,7 +405,7 @@ def build_coins(universe: dict, prices: dict[str, PriceRow], scans: dict[str, Co
     for symbol, row in sorted(prices.items(), key=lambda kv: (-kv[1].volume, kv[0])):
         if symbol not in universe:
             continue
-        base, decimals, stock = universe[symbol]
+        base, decimals = universe[symbol]
         scan = scans.get(symbol)
         rsi, spark = live_indicators(scan, row.price, as_of) if scan else (None, [])
         coin = {
@@ -415,8 +415,6 @@ def build_coins(universe: dict, prices: dict[str, PriceRow], scans: dict[str, Co
             "rsi": None if rsi is None else round(rsi, 1),
             "spark": [round(v, decimals) for v in spark] if len(spark) > 1 else None,
         }
-        if stock:
-            coin["stock"] = True
         if frames is not None:
             own = frames.get(symbol) or {}
             loaded += len(own)

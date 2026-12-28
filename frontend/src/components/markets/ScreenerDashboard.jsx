@@ -124,7 +124,7 @@ function PhoneSort({ active, onSort }) {
 function Results({ data, onOpen }) {
   const [settings, update] = useScreenerSettings();
   const [building, setBuilding] = useState(false);
-  const { ema, match, conditions, hideStocks } = settings;
+  const { ema, match, conditions } = settings;
   const isPhone = useIsPhone();
   const [favorites, toggleFavorite] = useFavorites();
   const [filter, setFilter] = useState('all');
@@ -144,14 +144,14 @@ function Results({ data, onOpen }) {
   // The oversold and overbought tabs use the 4H RSI, so the column shows that one there.
   const rsiTf = filter === 'oversold' || filter === 'overbought' ? '4h' : rsiColumnTf(conditions);
   const btc = useMemo(() => findBtc(data.coins), [data.coins]);
-  const coins = useMemo(() => withColumns(data.coins, { ema, rsiTf }).filter((c) => !hideStocks || !c.stock), [data.coins, ema, rsiTf, hideStocks]);
+  const coins = useMemo(() => withColumns(data.coins, { ema, rsiTf }), [data.coins, ema, rsiTf]);
   const screen = useMemo(() => ({ match, conditions: conditions.filter(isComplete) }), [match, conditions]);
   const signalsPending = data.signals_as_of == null;
 
   const rsiPending = isRsiPending(data);
   const highlights = useMemo(() => pickHighlights(coins), [coins]);
   const selected = useMemo(() => selectCoins(coins, { filter, favorites, query, sort, screen, btc }), [coins, filter, favorites, query, sort, screen, btc]);
-  const [rows, hold] = useSteadyRows(selected, coins, `${filter}|${query}|${sort?.key}|${sort?.dir}|${isPhone}|${ema}|${rsiTf}|${hideStocks}|${JSON.stringify(screen)}`);
+  const [rows, hold] = useSteadyRows(selected, coins, `${filter}|${query}|${sort?.key}|${sort?.dir}|${isPhone}|${ema}|${rsiTf}|${JSON.stringify(screen)}`);
   const active = activeSort(sort, filter, query);
   const visible = useMemo(() => rows.slice(0, limit), [rows, limit]);
   const empty = rows.length === 0 ? emptyState({ filter, query, rsiPending, screen, loading: signalsPending }) : null;

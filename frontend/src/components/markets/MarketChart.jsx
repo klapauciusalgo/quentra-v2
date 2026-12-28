@@ -1,10 +1,10 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   createChart, ColorType, CrosshairMode, CandlestickSeries, HistogramSeries, LineSeries, AreaSeries,
 } from 'lightweight-charts';
 import { CANDLE_COLORS, PRICE_LINE_COLOR, calculateRsiData, volumeColor } from '../TradingChart';
 import { formatUtcPlus7Time, formatUtcPlus7Tick } from '../../utils/chartTime';
-import { fmtMarketPrice, movingAverage } from '../../utils/markets';
+import { candleChange, changeClass, fmtChange, fmtMarketPrice, fmtPriceDiff, movingAverage } from '../../utils/markets';
 
 export const MOVING_AVERAGES = [25, 50, 55, 111];
 const MA_COLORS = {
@@ -50,10 +50,39 @@ function Legend({ bar, decimals, base }) {
           {item('H', fmtMarketPrice(bar.high, decimals))}
           {item('L', fmtMarketPrice(bar.low, decimals))}
           {item('C', fmtMarketPrice(bar.close, decimals), tone)}
+          {bar.change && item('Chg', fmtChange(bar.change.pct), `font-semibold ${changeClass(bar.change.pct)}`)}
           {item('Vol', `${compact.format(bar.volume)} ${base}`)}
           {bar.rsi != null && item('RSI', bar.rsi.toFixed(1))}
         </>
       )}
+    </div>
+  );
+}
+
+/** Label at the hovered candle: its close against the close before. Above the candle, or below when there is no room. */
+function ChangeTip({ api, bar, decimals }) {
+  const el = useRef(null);
+  useLayoutEffect(() => {
+    const { chart, candle } = api.current;
+    const x = chart.timeScale().timeToCoordinate(bar.time);
+    const top = candle.priceToCoordinate(bar.high), bottom = candle.priceToCoordinate(bar.low);
+    const { offsetWidth: w, offsetHeight: h } = el.current;
+    const known = x != null && top != null && bottom != null;
+    el.current.style.visibility = known ? 'visible' : 'hidden';
+    if (!known) return;
+    const left = Math.max(4, Math.min(x - w / 2, chart.timeScale().width() - w - 4));
+    const above = top - h - 10;
+    const y = above >= 2 ? above : Math.min(bottom + 10, chart.panes()[0].getHeight() - h - 4);
+    el.current.style.transform = `translate(${Math.round(left)}px, ${Math.round(y)}px)`;
+  });
+  return (
+    <div ref={el} aria-hidden="true" style={{ visibility: 'hidden' }}
+      className="absolute left-0 top-0 z-[3] pointer-events-none whitespace-nowrap rounded-[10px] px-2.5 py-1.5 text-center bg-apple-surface border border-black/[0.1] dark:border-white/[0.14] shadow-[0_4px_16px_rgba(0,0,0,0.14)] dark:shadow-[0_4px_16px_rgba(0,0,0,0.5)]">
+      <span className="block font-mono text-[13px] leading-[17px] tabular-nums">
+        <span className={`font-semibold ${changeClass(bar.change.pct)}`}>{fmtChange(bar.change.pct)}</span>
+        <span className="ml-2 text-[12px] text-apple-text">{fmtPriceDiff(bar.change.diff, decimals)}</span>
+      </span>
+      <span className="block text-[11px] leading-[14px] text-apple-muted">vs previous close</span>
     </div>
   );
 }
@@ -66,6 +95,7 @@ export default function MarketChart({ viewKey, candles, base, decimals, isDark, 
   const box = useRef(null);
   const api = useRef(null);
   const [hoverTime, setHoverTime] = useState(null);
+  const [onPrice, setOnPrice] = useState(false); // the pointer is on the candles, not on the RSI
   const needOlder = useRef(onNeedOlder);
   needOlder.current = onNeedOlder;
   const rsi = useMemo(() => calculateRsiData(candles), [candles]);
@@ -93,7 +123,10 @@ export default function MarketChart({ viewKey, candles, base, decimals, isDark, 
     osc.setStretchFactor(0.24);
     osc.priceScale('right').applyOptions({ scaleMargins: { top: 0.08, bottom: 0.08 } });
 
-    chart.subscribeCrosshairMove((p) => setHoverTime(p.point && p.time ? p.time : null));
+    chart.subscribeCrosshairMove((p) => {
+      setHoverTime(p.point && p.time ? p.time : null);
+      setOnPrice(Boolean(p.point) && p.paneIndex === 0);
+    });
     chart.timeScale().subscribeVisibleLogicalRangeChange((r) => {
       if (r && r.from < 60 && Date.now() > api.current.quietUntil) needOlder.current?.();
     });
@@ -159,8 +192,9 @@ export default function MarketChart({ viewKey, candles, base, decimals, isDark, 
     const hovered = hoverTime != null && candles.find((c) => c.time === hoverTime);
     const c = hovered || candles.at(-1);
     if (!c) return null;
-    const i = rsi.rsi.length - (candles.length - candles.indexOf(c));
-    return { ...c, hovered: Boolean(hovered), rsi: rsi.rsi[i]?.value ?? null };
+    const index = candles.indexOf(c);
+    const i = rsi.rsi.length - (candles.length - index);
+    return { ...c, hovered: Boolean(hovered), change: candleChange(candles, index), rsi: rsi.rsi[i]?.value ?? null };
   }, [hoverTime, candles, rsi]);
 
   return (
@@ -168,6 +202,7 @@ export default function MarketChart({ viewKey, candles, base, decimals, isDark, 
       <Legend bar={bar} decimals={decimals} base={base} />
       <div className="relative flex-1 min-h-0">
         <div ref={box} role="img" aria-label={label} className="absolute inset-0" />
+        {bar?.hovered && onPrice && bar.change && <ChangeTip api={api} bar={bar} decimals={decimals} />}
         <div aria-hidden="true" className={`absolute left-2 z-[3] pointer-events-none text-[11px] font-semibold text-apple-text ${candles.length > 14 ? '' : 'hidden'}`} style={{ top: 'calc((100% - 28px) * 0.76 + 6px)' }}>
           RSI 14 <span className="ml-1.5" style={{ color: isDark ? '#F2C94C' : '#8A6A00' }}>MA 9</span>
         </div>

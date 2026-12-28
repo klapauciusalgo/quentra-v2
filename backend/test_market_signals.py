@@ -103,7 +103,7 @@ def test_bad_closes_are_dropped():
 
 
 # --------------------------------------------------------------------- stocks
-def test_tokenized_stocks_are_marked_and_coins_ending_in_b_are_not():
+def test_tokenized_stocks_are_left_out_and_coins_ending_in_b_stay():
     def row(symbol, low, high):
         out = info_row(symbol)
         out["filters"].append({"filterType": "PERCENT_PRICE_BY_SIDE", "bidMultiplierUp": "1.1",
@@ -112,7 +112,7 @@ def test_tokenized_stocks_are_marked_and_coins_ending_in_b_are_not():
     rows = [row("NVDABUSDT", "0.8", "1.2"), row("BNBUSDT", "0.5", "2"), row("ARBUSDT", "0.5", "2"),
             row("XAUTUSDT", "0.8", "1.2"), info_row("SHIBUSDT")]
     out = md.parse_universe(json.dumps({"symbols": rows}).encode())
-    assert [s for s, v in out.items() if v.stock] == ["NVDABUSDT"]
+    assert set(out) == {"BNBUSDT", "ARBUSDT", "XAUTUSDT", "SHIBUSDT"}
     assert all(v.decimals == 2 for v in out.values())
 
 

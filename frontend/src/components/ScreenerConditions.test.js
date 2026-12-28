@@ -86,8 +86,8 @@ test('counts separate "does not match" from "no data"', () => {
   assert.equal(matches(COINS[4], { match: 'any', conditions: [ema('above'), ema('below')] }), false);
 });
 
-test('breadth ignores coins without data and tokenized stocks', () => {
-  const rows = breadth([...COINS, coin('NVDAB', [9, 9, 9], { stock: true })], 50);
+test('breadth ignores coins without data', () => {
+  const rows = breadth(COINS, 50);
   assert.deepEqual(rows[2], { tf: '4h', above: 3, total: 4, pct: 75 });
   assert.deepEqual(rows[3], { tf: '1d', above: 2, total: 3, pct: 67 });
   assert.equal(breadth([COINS[4]], 50)[0].pct, null);
@@ -117,9 +117,9 @@ test('conditions work together with the tabs and the search', () => {
 });
 
 test('settings survive a round trip and bad storage is cleaned', () => {
-  const s = { match: 'any', conditions: [ema('crossUp', 111, '1w', 5), rsi('above', 62.5, '30m'), rsi('below', '')], ema: 111, hideStocks: true, saved: [{ name: 'A', match: 'all', conditions: [rsi('below', 30)] }] };
+  const s = { match: 'any', conditions: [ema('crossUp', 111, '1w', 5), rsi('above', 62.5, '30m'), rsi('below', '')], ema: 111, saved: [{ name: 'A', match: 'all', conditions: [rsi('below', 30)] }] };
   assert.deepEqual(parseSettings(JSON.stringify(s)), s);
-  const empty = { match: 'all', conditions: [], ema: 50, hideStocks: false, saved: [] };
+  const empty = { match: 'all', conditions: [], ema: 50, saved: [] };
   for (const raw of [null, '', '{', '5', '[]', '{"conditions":3,"saved":{}}']) assert.deepEqual(parseSettings(raw), empty);
   const bad = parseSettings(JSON.stringify({ conditions: [{ kind: 'constructor' }, null, { kind: 'ema', ema: 7, tf: '5m', op: 'x' }, { kind: 'rsi', value: 900 }, { kind: 'rsi', value: 'abc' }], saved: [{ name: ' ', conditions: [rsi('above', 1)] }, { name: 'a', conditions: [] }] }));
   assert.deepEqual(bad.conditions, [ema('above', 50, '4h', 3), rsi('below', 100), rsi('below', '')]);

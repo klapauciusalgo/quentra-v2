@@ -141,7 +141,7 @@ export function parseSettings(raw) {
     .map((s) => ({ name: cleanName(s?.name), ...cleanFilter(s) }))
     .filter((s) => s.name && s.conditions.length && !names.has(s.name.toLowerCase()) && names.add(s.name.toLowerCase()))
     .slice(0, MAX_SAVED);
-  return { ...cleanFilter(v), ema: oneOf(EMA_PERIODS, v?.ema, 50), hideStocks: v?.hideStocks === true, saved };
+  return { ...cleanFilter(v), ema: oneOf(EMA_PERIODS, v?.ema, 50), saved };
 }
 
 const key = (f) => JSON.stringify([f.conditions.length > 1 ? f.match : 'all', f.conditions]);
@@ -157,11 +157,10 @@ export function saveFilter(saved, name, { match, conditions }) {
 /** Sides of the five timeframes for one EMA: 1 above, -1 below, 0 no data. */
 export const trendOf = (coin, ema) => TIMEFRAMES.map((tf) => Math.sign(emaGap(coin, tf, ema) ?? 0));
 
-/** Share of coins above the EMA per timeframe. Tokenized stocks are not part of the crypto market. */
+/** Share of coins above the EMA per timeframe. */
 export function breadth(coins, ema) {
-  const own = coins.filter((c) => !c.stock);
   return TIMEFRAMES.map((tf) => {
-    const gaps = own.map((c) => emaGap(c, tf, ema)).filter((g) => g != null);
+    const gaps = coins.map((c) => emaGap(c, tf, ema)).filter((g) => g != null);
     const above = gaps.filter((g) => g > 0).length;
     return { tf, above, total: gaps.length, pct: gaps.length ? Math.round((above / gaps.length) * 100) : null };
   });

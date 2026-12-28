@@ -240,7 +240,6 @@ def test_universe_filter():
     out = md.parse_universe(json.dumps({"rateLimits": [{"limit": 1}], "symbols": rows}).encode())
     assert {s: v[:2] for s, v in out.items()} == {"SOLUSDT": ("SOL", 2), "PEPEUSDT": ("PEPE", 8), "1INCHUSDT": ("1INCH", 4), "BIGUSDT": ("BIG", 0),
                    "USTCUSDT": ("USTC", 2), "PAXGUSDT": ("PAXG", 2)}
-    assert not any(v.stock for v in out.values())
     with pytest.raises(ValueError):
         md.parse_universe(b'{"symbols": []}')
 

@@ -77,7 +77,8 @@ export default function Header({
             </span>
           </div>
 
-          <div className="hidden sm:block">
+          {/* The header drops its least important parts as it gets narrower, so nothing overlaps. */}
+          <div className="hidden min-[1100px]:block">
             <div className="flex items-center gap-2">
               <span className="font-semibold text-base tracking-tight text-apple-text">
                 Quentra
@@ -86,7 +87,7 @@ export default function Header({
                 Pro
               </span>
             </div>
-            <p className="text-[11px] text-apple-muted hidden sm:block">
+            <p className="text-[11px] text-apple-muted whitespace-nowrap hidden min-[1600px]:block">
               Quantitative Algorithmic Platform
             </p>
           </div>
@@ -137,9 +138,9 @@ export default function Header({
           </div>
 
           {/* Live Ticker Telemetry */}
-          <div className="hidden sm:flex items-center gap-3 bg-black/[0.03] dark:bg-white/[0.04] hover:bg-black/[0.05] dark:hover:bg-white/[0.06] border border-black/[0.08] dark:border-white/[0.08] rounded-2xl px-3.5 py-1.5 transition-colors min-w-0">
+          <div className="hidden min-[900px]:flex shrink-0 whitespace-nowrap items-center gap-3 bg-black/[0.03] dark:bg-white/[0.04] hover:bg-black/[0.05] dark:hover:bg-white/[0.06] border border-black/[0.08] dark:border-white/[0.08] rounded-2xl px-3.5 py-1.5 transition-colors min-w-0">
             <div className="flex items-center gap-2">
-              <span className="text-xs font-semibold text-apple-muted tracking-wide">
+              <span className="hidden min-[1180px]:inline text-xs font-semibold text-apple-muted tracking-wide">
                 {selectedAsset === 'ETHUSDT' ? 'ETH/USDT' : 'BTC/USDT'}
               </span>
               <span
@@ -156,7 +157,7 @@ export default function Header({
             </div>
 
             <div
-              className={`text-xs font-medium px-2 py-0.5 rounded-full border tabular-nums ${
+              className={`hidden lg:block text-xs font-medium px-2 py-0.5 rounded-full border tabular-nums ${
                 isPositive
                   ? 'text-apple-green bg-apple-green/10 border-apple-green/20'
                   : 'text-apple-red bg-apple-red/10 border-apple-red/20'
@@ -165,15 +166,15 @@ export default function Header({
               {formatPercent(ticker?.change_24h_pct || 0)}
             </div>
 
-            <div className="hidden xl:flex items-center gap-3 text-xs text-apple-muted border-l border-black/10 dark:border-white/10 pl-3">
-              <div>
-                <span className="text-apple-dim">High: </span>
+            <div className="hidden min-[1320px]:grid gap-y-px text-[11px] leading-[14px] text-apple-muted border-l border-black/10 dark:border-white/10 pl-3">
+              <div className="flex justify-between gap-2">
+                <span className="text-apple-dim">High</span>
                 <span className="text-apple-text font-mono tabular-nums">
                   {formatPrice(ticker?.high_24h || (selectedAsset === 'ETHUSDT' ? 2850 : 79800))}
                 </span>
               </div>
-              <div>
-                <span className="text-apple-dim">Low: </span>
+              <div className="flex justify-between gap-2">
+                <span className="text-apple-dim">Low</span>
                 <span className="text-apple-text font-mono tabular-nums">
                   {formatPrice(ticker?.low_24h || (selectedAsset === 'ETHUSDT' ? 2680 : 76100))}
                 </span>
@@ -186,7 +187,7 @@ export default function Header({
         <div className="flex items-center gap-1.5 sm:gap-2.5 shrink-0">
           {/* Binance WebSocket Status */}
           <div role="status" title={`Stream: ${!signalBackendAvailable ? 'Signal Offline' : isLive ? 'Live' : 'Syncing'}`}
-            className="flex items-center gap-1.5 bg-black/[0.03] dark:bg-white/[0.04] border border-black/[0.08] dark:border-white/[0.08] rounded-full px-2.5 sm:px-3 py-2 sm:py-1 text-xs">
+            className="hidden min-[385px]:flex items-center gap-1.5 bg-black/[0.03] dark:bg-white/[0.04] border border-black/[0.08] dark:border-white/[0.08] rounded-full px-2.5 sm:px-3 py-2 sm:py-1 text-xs">
             <span
               className={`w-2 h-2 rounded-full ${
                 isLive
@@ -194,7 +195,7 @@ export default function Header({
                   : 'bg-apple-orange animate-pulse'
               }`}
             />
-            <span className="hidden 2xl:inline text-apple-muted font-normal">Stream:</span>
+            <span className="hidden min-[1600px]:inline text-apple-muted font-normal">Stream:</span>
             <span
               className={`hidden sm:inline font-medium ${
                 isLive ? 'text-apple-green' : 'text-apple-orange'
@@ -214,18 +215,19 @@ export default function Header({
                 playRetroSound('blip');
                 onGoToLanding();
               }}
-              className="hidden sm:flex items-center gap-1.5 px-3 py-1 text-xs font-medium text-apple-muted hover:text-apple-text bg-black/[0.03] dark:bg-white/[0.04] hover:bg-black/[0.06] dark:hover:bg-white/[0.08] border border-black/[0.08] dark:border-white/[0.08] rounded-full transition-colors cursor-pointer"
+              className="hidden md:flex items-center justify-center gap-1.5 min-h-[34px] min-w-[34px] min-[1440px]:min-h-0 min-[1440px]:px-3 py-1 text-xs font-medium text-apple-muted hover:text-apple-text bg-black/[0.03] dark:bg-white/[0.04] hover:bg-black/[0.06] dark:hover:bg-white/[0.08] border border-black/[0.08] dark:border-white/[0.08] rounded-full transition-colors cursor-pointer"
               title="Return to Product Overview Landing Page"
+              aria-label="Overview"
             >
               <Compass className="w-3.5 h-3.5 text-apple-blue" />
-              <span>Overview</span>
+              <span className="hidden min-[1440px]:inline">Overview</span>
             </button>
           )}
 
           {/* Theme Switcher: Light / Dark Toggle */}
           <button
             onClick={onToggleTheme}
-            className="w-8 h-8 rounded-full bg-black/[0.04] dark:bg-white/[0.05] hover:bg-black/[0.08] dark:hover:bg-white/[0.1] active:scale-[0.96] border border-black/10 dark:border-white/10 flex items-center justify-center text-apple-muted hover:text-apple-text transition-all cursor-pointer min-w-[34px] min-h-[34px]"
+            className="w-8 h-8 rounded-full bg-black/[0.04] dark:bg-white/[0.05] hover:bg-black/[0.08] dark:hover:bg-white/[0.1] active:scale-[0.96] border border-black/10 dark:border-white/10 hidden min-[350px]:flex items-center justify-center text-apple-muted hover:text-apple-text transition-all cursor-pointer min-w-[34px] min-h-[34px]"
             title={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
             aria-label="Toggle theme mode"
           >

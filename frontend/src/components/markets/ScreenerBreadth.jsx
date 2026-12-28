@@ -13,7 +13,7 @@ export default function ScreenerBreadth({ coins, ema, onEma, loading }) {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
         <div className="min-w-0">
           <h2 className="text-[14px] font-semibold text-apple-text">Coins above EMA {ema}</h2>
-          <p className="text-[12px] text-apple-muted">Share of the crypto market in an uptrend. Tokenized stocks are not counted.</p>
+          <p className="text-[12px] text-apple-muted">Share of the crypto market in an uptrend.</p>
         </div>
         <div className="max-sm:[&_button]:min-h-[40px]"><FilterTabs value={ema} onChange={onEma} options={OPTIONS} label="EMA for breadth and the Trend column" /></div>
       </div>
