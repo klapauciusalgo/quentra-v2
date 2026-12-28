@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useMemo } from 'react';
+import React, { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import Header from './components/Header';
 import LandingPage from './components/LandingPage';
 import StrategyRibbon, { StrategyDetailCard } from './components/StrategyRibbon';
@@ -8,9 +8,11 @@ import StrategyDetail from './components/StrategyDetail';
 import RiskCalculator from './components/RiskCalculator';
 import SignalRadar from './components/SignalRadar';
 import { playRetroSound } from './utils/formatters';
-import { BarChart3, Compass, ShieldCheck, Grid, Wallet, Orbit } from 'lucide-react';
+import { BarChart3, Compass, ShieldCheck, Grid, Wallet, Orbit, CandlestickChart, ListFilter } from 'lucide-react';
 import PortfolioDashboard from './components/portfolio/PortfolioDashboard';
 import AltseasonDashboard from './components/altseason/AltseasonDashboard';
+import MarketsDashboard from './components/markets/MarketsDashboard';
+import ScreenerDashboard from './components/markets/ScreenerDashboard';
 import { API_BASE, getWsUrl } from './config';
 import {
   eventFromWsMessage,
@@ -167,8 +169,25 @@ function TradingApp() {
     return 'landing';
   });
 
-  // View Filter Segment: 'all' | 'chart' | 'catalog' | 'risk'
+  // View Filter Segment: 'all' | 'altseason' | 'chart' | 'catalog' | 'risk' | 'portfolio' | 'markets' | 'screener'
   const [activeView, setActiveView] = useState(START_LINK.view || 'all');
+
+  // Coin shown in Markets: kept on this device, also set from the Screener.
+  const [marketSymbol, setMarketSymbol] = useState(() => {
+    try {
+      const saved = localStorage.getItem('quentra_market_symbol');
+      return /^[A-Z0-9]{1,30}USDT$/.test(saved || '') ? saved : 'SOLUSDT';
+    } catch { return 'SOLUSDT'; }
+  });
+  const selectMarket = useCallback((symbol) => {
+    setMarketSymbol(symbol);
+    try { localStorage.setItem('quentra_market_symbol', symbol); } catch { /* storage blocked */ }
+  }, []);
+  const openMarket = useCallback((symbol) => {
+    selectMarket(symbol);
+    setActiveView('markets');
+    window.scrollTo({ top: 0 });
+  }, [selectMarket]);
 
   // Modals & Banners
   const [detailStrategyId, setDetailStrategyId] = useState(null);
@@ -1202,7 +1221,7 @@ function TradingApp() {
         
         {/* Apple Segmented View Switcher */}
         <div className="flex items-center justify-between gap-3 flex-wrap pb-1">
-          <div className="apple-segmented-container w-full sm:w-auto overflow-x-auto no-scrollbar">
+          <div className="apple-segmented-container max-sm:!grid-cols-4 w-full sm:w-auto overflow-x-auto no-scrollbar">
             <button
               onClick={() => {
                 playRetroSound('select');
@@ -1210,7 +1229,7 @@ function TradingApp() {
               }}
               className={`apple-segmented-item flex-1 sm:flex-none justify-center ${activeView === 'all' ? 'active' : ''}`}
             >
-              <Grid className="w-3.5 h-3.5" />
+              <Grid className="w-3.5 h-3.5 shrink-0 max-[359px]:hidden" />
               <span className="sm:hidden">Home</span>
               <span className="hidden sm:inline">Full Platform</span>
             </button>
@@ -1221,7 +1240,7 @@ function TradingApp() {
               }}
               className={`apple-segmented-item flex-1 sm:flex-none justify-center ${activeView === 'altseason' ? 'active' : ''}`}
             >
-              <Orbit className="w-3.5 h-3.5" />
+              <Orbit className="w-3.5 h-3.5 shrink-0 max-[359px]:hidden" />
               <span className="sm:hidden">Alts</span>
               <span className="hidden sm:inline">Altseason</span>
             </button>
@@ -1232,7 +1251,7 @@ function TradingApp() {
               }}
               className={`apple-segmented-item flex-1 sm:flex-none justify-center ${activeView === 'chart' ? 'active' : ''}`}
             >
-              <BarChart3 className="w-3.5 h-3.5" />
+              <BarChart3 className="w-3.5 h-3.5 shrink-0 max-[359px]:hidden" />
               <span className="sm:hidden">Chart</span>
               <span className="hidden sm:inline">Execution Chart</span>
             </button>
@@ -1243,7 +1262,7 @@ function TradingApp() {
               }}
               className={`apple-segmented-item flex-1 sm:flex-none justify-center ${activeView === 'catalog' ? 'active' : ''}`}
             >
-              <Compass className="w-3.5 h-3.5" />
+              <Compass className="w-3.5 h-3.5 shrink-0 max-[359px]:hidden" />
               <span className="sm:hidden">Algos</span>
               <span className="hidden sm:inline">Strategy Directory</span>
             </button>
@@ -1254,7 +1273,7 @@ function TradingApp() {
               }}
               className={`apple-segmented-item flex-1 sm:flex-none justify-center ${activeView === 'risk' ? 'active' : ''}`}
             >
-              <ShieldCheck className="w-3.5 h-3.5" />
+              <ShieldCheck className="w-3.5 h-3.5 shrink-0 max-[359px]:hidden" />
               <span className="sm:hidden">Risk</span>
               <span className="hidden sm:inline">Risk Gate</span>
             </button>
@@ -1265,12 +1284,32 @@ function TradingApp() {
               }}
               className={`apple-segmented-item flex-1 sm:flex-none justify-center ${activeView === 'portfolio' ? 'active' : ''}`}
             >
-              <Wallet className="w-3.5 h-3.5" />
+              <Wallet className="w-3.5 h-3.5 shrink-0 max-[359px]:hidden" />
               <span>Portfolio</span>
+            </button>
+            <button
+              onClick={() => {
+                playRetroSound('select');
+                setActiveView('markets');
+              }}
+              className={`apple-segmented-item flex-1 sm:flex-none justify-center ${activeView === 'markets' ? 'active' : ''}`}
+            >
+              <CandlestickChart className="w-3.5 h-3.5 shrink-0 max-[359px]:hidden" />
+              <span>Markets</span>
+            </button>
+            <button
+              onClick={() => {
+                playRetroSound('select');
+                setActiveView('screener');
+              }}
+              className={`apple-segmented-item flex-1 sm:flex-none justify-center ${activeView === 'screener' ? 'active' : ''}`}
+            >
+              <ListFilter className="w-3.5 h-3.5 shrink-0 max-[359px]:hidden" />
+              <span>Screener</span>
             </button>
           </div>
 
-          <div className="text-xs text-apple-dim hidden sm:block">
+          <div className={`text-xs text-apple-dim hidden ${['markets', 'screener'].includes(activeView) ? '' : 'sm:block'}`}>
             Ground truth {selectedAsset === 'ETHUSDT' ? 'ETH' : 'BTC'} backtest data: 2020-2026
           </div>
         </div>
@@ -1370,6 +1409,18 @@ function TradingApp() {
         {activeView === 'portfolio' && (
           <section>
             <PortfolioDashboard />
+          </section>
+        )}
+
+        {activeView === 'markets' && (
+          <section>
+            <MarketsDashboard symbol={marketSymbol} onSelectSymbol={selectMarket} isDark={theme === 'dark'} />
+          </section>
+        )}
+
+        {activeView === 'screener' && (
+          <section>
+            <ScreenerDashboard onOpenCoin={openMarket} />
           </section>
         )}
 

@@ -76,7 +76,7 @@ export function rsiPaneHeight(chartHeight) {
   return Math.round(Math.min(155, Math.max(96, (Number(chartHeight) || 650) * 0.24)));
 }
 
-function calculateRsiData(candles, period = 14, maPeriod = 9) {
+export function calculateRsiData(candles, period = 14, maPeriod = 9) {
   if (!Array.isArray(candles) || candles.length <= period) {
     return { rsi: [], ma: [], levels: [] };
   }

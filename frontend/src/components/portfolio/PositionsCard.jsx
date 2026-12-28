@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { fmtUsd, fmtPctSigned } from '../../utils/portfolio';
-import { validateLevel, levelPreview, priceFromPct, pctFromPrice, fmtPctInput, parsePct, tpslChanges, closePreview, parsePrice, fmtSize } from '../../utils/positions';
+import { validateLevel, levelPreview, priceFromPct, pctFromPrice, fmtPctInput, parsePct, tpslChanges, closePreview, parsePrice, fmtSize, positionValue } from '../../utils/positions';
 import { Card, SideTag, Pill, Segmented, signClass, tint } from './ui';
 
 const fmtPx = (v) => fmtUsd(v, { digits: v >= 1 ? 2 : 4 });
@@ -18,6 +18,17 @@ function LiqMeter({ pct }) {
       <div className="h-1 rounded-full mt-1 overflow-hidden" style={{ background: tint('--apple-muted', 16) }} aria-hidden="true">
         <div className="h-full rounded-full" style={{ width: `${Math.min(100, v ?? 0)}%`, background: `var(${tone})` }} />
       </div>
+    </div>
+  );
+}
+
+/** Position value in dollars at the live mark price, with the coin amount below. */
+function PositionSize({ p }) {
+  const value = positionValue(p);
+  return (
+    <div className="font-mono tabular-nums whitespace-nowrap">
+      <div className="font-semibold text-apple-text">{value == null ? '—' : fmtUsd(value)}</div>
+      <div className="text-[11px] text-apple-muted">{fmtSize(p.size)} {p.coin}</div>
     </div>
   );
 }
@@ -211,7 +222,7 @@ export default function PositionsCard({ positions, manage }) {
     <button type="button" onClick={closeAll} disabled={Boolean(busy)} className={`${btn} shrink-0`}
       style={{ color: 'var(--apple-red)', background: tint('--apple-red', 10) }}>{busy === 'all' ? 'Closing…' : 'Close all'}</button>
   );
-  const headers = ['Market', 'Entry → Mark', 'Unrealized', 'TP / SL', 'Liquidation', ...(manage ? [''] : [])];
+  const headers = ['Market', 'Size', 'Entry → Mark', 'Unrealized', 'TP / SL', 'Liquidation', ...(manage ? [''] : [])];
 
   return (
     <Card title="Open positions" note={`${positions.length} on Hyperliquid perps · marks update live`} className="lg:col-span-2" action={closeAllButton}>
@@ -243,11 +254,14 @@ export default function PositionsCard({ positions, manage }) {
                             <span className="text-[10px] text-apple-dim">{p.leverage}× {p.leverage_type}</span>
                           </div>
                           <div className="flex items-center gap-2 mt-1 whitespace-nowrap text-[11px]">
-                            <span className="font-mono tabular-nums text-apple-text">{fmtSize(p.size)} {p.coin}</span>
                             {p.algo ? <Pill tone="blue">{p.algo}</Pill> : <span className="text-apple-dim">Manual</span>}
                           </div>
                         </td>
-                        <td className="px-2 py-3 font-mono tabular-nums text-apple-muted whitespace-nowrap">{fmtPx(p.entry)} → <span className="text-apple-text">{fmtPx(p.mark)}</span></td>
+                        <td className="px-2 py-3"><PositionSize p={p} /></td>
+                        <td className="px-2 py-3 font-mono tabular-nums text-[12px] leading-5 whitespace-nowrap">
+                          <div className="text-apple-muted">{fmtPx(p.entry)}</div>
+                          <div className="text-apple-text"><span className="text-apple-dim" aria-hidden="true">→ </span>{fmtPx(p.mark)}</div>
+                        </td>
                         <td className="px-2 py-3 font-mono tabular-nums whitespace-nowrap">
                           <span className={`font-semibold ${signClass(p.unrealized_pnl)}`}>{fmtUsd(p.unrealized_pnl, { sign: true })}</span>
                           <span className={`ml-1.5 text-[11px] ${signClass(p.roe_pct)}`}>{fmtPctSigned(p.roe_pct, 1)}</span>
@@ -287,7 +301,7 @@ export default function PositionsCard({ positions, manage }) {
                     </div>
                   </div>
                   <dl className="grid grid-cols-2 gap-x-3 gap-y-2 mt-3 text-[11px]">
-                    <div><dt className="text-apple-dim">Size</dt><dd className="font-mono text-apple-text">{fmtSize(p.size)} {p.coin}</dd></div>
+                    <div><dt className="text-apple-dim">Size</dt><dd><PositionSize p={p} /></dd></div>
                     <div><dt className="text-apple-dim">Entry → Mark</dt><dd className="font-mono text-apple-text">{fmtPx(p.entry)} → {fmtPx(p.mark)}</dd></div>
                     <div><dt className="text-apple-dim">TP / SL</dt><dd><Levels p={p} /></dd></div>
                     <div><dt className="text-apple-dim">Liquidation</dt><dd><LiqMeter pct={p.liq_distance_pct} /></dd></div>

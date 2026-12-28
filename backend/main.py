@@ -12,6 +12,7 @@ FastAPI Application providing:
 import os
 import json
 import asyncio
+import functools
 import logging
 import re
 import threading
@@ -504,6 +505,7 @@ async def lifespan(app: FastAPI):
     altseason_task = asyncio.create_task(_altseason_loop())
     ticker_task = asyncio.create_task(binance_manager.start_ticker_stream())
     kline_task = asyncio.create_task(binance_manager.start_kline_stream())
+    market_data.start()
     
     yield
     
@@ -515,6 +517,7 @@ async def lifespan(app: FastAPI):
     altseason_task.cancel()
     await asyncio.gather(ticker_task, kline_task, return_exceptions=True)
     await push_service.stop()
+    await market_data.stop()
 
 # The interactive docs load scripts from a CDN on the origin that holds wallet
 # sessions, so they are off unless the operator asks for them.
@@ -566,6 +569,9 @@ widget_api.configure(hl_client=lambda net: _hl_client(net),
 # Altseason early-warning dashboard (public, read-only research snapshot).
 from altseason_api import router as altseason_router
 app.include_router(altseason_router)
+# Markets and Screener pages: other coins' prices, RSI and candles (public, read-only).
+import market_data
+app.include_router(market_data.router)
 
 # The frontend is served from this origin, so no other site needs the API. Extra
 # origins can be listed in QUENTRA_CORS_ORIGINS; they never get cookies.
@@ -722,7 +728,13 @@ def _normalize_event_timestamp(value):
         return int(numeric / 1000) if numeric > 1e12 else int(numeric)
     if not isinstance(value, str) or not value.strip():
         return None
-    text = value.strip()
+    return _parse_event_time(value.strip())
+
+
+@functools.lru_cache(maxsize=32_768)
+def _parse_event_time(text: str) -> Optional[int]:
+    """Date parsing is slow and the catalogs repeat the same few thousand trade dates
+    on every request, so each text is parsed once."""
     try:
         numeric = float(text)
         return int(numeric / 1000) if numeric > 1e12 else int(numeric)
@@ -1035,6 +1047,9 @@ async def request_has_pro_access(request: Request) -> bool:
     return has_pro_access(user)
 
 
+_STRATEGY_LIST_BUILDS: dict = {}
+
+
 @app.get("/api/strategies")
 async def list_strategies(request: Request, symbol: str = Query(default="BTCUSDT", description="Symbol: BTCUSDT, ETHUSDT")):
     sym = symbol.upper()
@@ -1044,7 +1059,15 @@ async def list_strategies(request: Request, symbol: str = Query(default="BTCUSDT
     # Building and serialising the full catalog (~2 MB with trade logs) takes
     # seconds; doing it on the event loop stalled the radar, feed and
     # WebSocket for every other client. Run it in a worker thread.
-    body = await asyncio.to_thread(_strategy_list_json, target_catalog, sym, is_pro, rules)
+    # The app asks for the same list several times while it opens: requests that
+    # overlap share one build. Nothing is kept once it is done, so data stays live.
+    key = (sym, is_pro, rules)
+    build = _STRATEGY_LIST_BUILDS.get(key)
+    if build is None:
+        build = asyncio.ensure_future(asyncio.to_thread(_strategy_list_json, target_catalog, sym, is_pro, rules))
+        _STRATEGY_LIST_BUILDS[key] = build
+        build.add_done_callback(lambda _: _STRATEGY_LIST_BUILDS.pop(key, None))
+    body = await asyncio.shield(build)  # one client leaving must not cancel it for the others
     return Response(content=body, media_type="application/json")
 
 

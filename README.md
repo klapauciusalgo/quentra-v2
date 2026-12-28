@@ -372,6 +372,11 @@ Hapus juga baris Altseason lewat `crontab -e` dan folder `~/quentra`.
     - Tiap wallet memilih jenis notifikasi dan algo yang dipantau.
     - Widget iPhone untuk Home Screen dan Lock Screen lewat Scriptable.
 
+12. **Markets dan Screener**:
+    - Markets: chart semua pair USDT spot Binance (candle, volume, RSI, MA; 30M sampai 1W) dengan pencarian, favorit, dan harga live.
+    - Screener: tabel semua coin dengan perubahan 24 jam, volume, dan RSI 14 (4H), plus filter gainers, losers, oversold, dan overbought. Klik coin untuk membuka chart-nya.
+    - Data publik Binance tanpa API key, hanya disimpan di memori. Algo dan trading tetap untuk BTC dan ETH saja.
+
 ---
 
 ## Pengembangan

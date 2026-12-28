@@ -17,7 +17,7 @@ export function pushStatus({ secure, platform, standalone, supported, permission
   return permission === 'granted' && subscribed ? 'on' : 'off';
 }
 
-const VIEWS = ['all', 'altseason', 'chart', 'catalog', 'risk', 'portfolio'];
+const VIEWS = ['all', 'altseason', 'chart', 'catalog', 'risk', 'portfolio', 'markets', 'screener'];
 
 /** "/app?strategy=x&asset=ETHUSDT&view=portfolio" -> what to open. Unknown values are dropped. */
 export function parseAppLink(path) {

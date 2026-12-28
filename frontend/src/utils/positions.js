@@ -96,6 +96,12 @@ export function closePreview(p, fraction) {
   return { qty: q, value: q * p.mark, pnl: (p.mark - p.entry) * q * dir, tooSmall, closesAll };
 }
 
+/** Dollar value of a position at the live mark price, or null when a price is missing. */
+export function positionValue(p) {
+  const v = Math.abs(p.size) * p.mark;
+  return Number.isFinite(v) && v > 0 ? v : null;
+}
+
 /** Decimal places for a coin amount (keeps sizes readable without losing precision). */
 export function fmtSize(v) {
   if (!v) return '0';

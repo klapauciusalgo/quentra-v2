@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parsePrice, validateLevel, levelPreview, levelFromMark, priceFromPct, pctFromPrice, fmtPctInput, parsePct, tpslChanges, closePreview, fmtSize } from './positions.js';
+import { parsePrice, validateLevel, levelPreview, levelFromMark, priceFromPct, pctFromPrice, fmtPctInput, parsePct, tpslChanges, closePreview, fmtSize, positionValue } from './positions.js';
 
 const long = { coin: 'BTC', side: 'LONG', size: 0.01, entry: 48_000, mark: 50_000 };
 const short = { coin: 'ETH', side: 'SHORT', size: 1, entry: 2_000, mark: 1_900 };
@@ -77,4 +77,11 @@ test('percentage fields: loss % for SL, gain % for TP, from the entry', () => {
   assert.equal(parsePct('2,5%'), 2.5);
   assert.equal(parsePct(''), null);
   assert.ok(Number.isNaN(parsePct('x')));
+});
+
+test('position value uses the live mark, and is blank without a price', () => {
+  assert.equal(positionValue(long), 500);
+  assert.equal(positionValue(short), 1_900);
+  assert.equal(positionValue({ size: 1, mark: null }), null);
+  assert.equal(positionValue({ size: 1 }), null);
 });
