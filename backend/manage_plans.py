@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Admin: give a wallet the Pro plan, take it back, or list Pro wallets.
+"""Admin: give a wallet or email account the Pro plan, take it back, or list Pro accounts.
 
     python3 manage_plans.py pro 0xABC... [--note "paid via X DM, Dec 2026"]
     python3 manage_plans.py regular 0xABC...
     python3 manage_plans.py show 0xABC...
+    python3 manage_plans.py pro someone@example.com   (they must have signed in once)
     python3 manage_plans.py list
 
-Every wallet is Regular until set here. The change applies on the wallet's next
+Everyone is Regular until set here. The change applies on their next
 request; no restart and no new sign-in needed.
 """
 from __future__ import annotations
@@ -15,6 +16,7 @@ import argparse
 import sys
 from datetime import datetime, timezone
 
+from mailer import normalize_email
 from hyperliquid_info import normalize_address
 from wallet_store import WalletStore
 
@@ -34,14 +36,21 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "list":
         rows = store.plans()
         if not rows:
-            print("No Pro wallets yet.")
+            print("No Pro accounts yet.")
         for r in rows:
             when = datetime.fromtimestamp(r["updated_at"], timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-            print(f"{r['address']}  {r['plan']:<7}  {when}  {r['note'] or ''}")
+            mail = (store.account_of(r["address"]) or {}).get("email")
+            print(f"{r['address']}{f' ({mail})' if mail else ''}  {r['plan']:<7}  {when}  {r['note'] or ''}")
         return 0
 
     try:
-        address = normalize_address(args.address)
+        if "@" in args.address:
+            account = store.email_account(normalize_email(args.address))
+            if not account:
+                raise ValueError("no account with this email yet; its owner must sign in once first")
+            address = account["wallet"] or account["id"]
+        else:
+            address = normalize_address(args.address)
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

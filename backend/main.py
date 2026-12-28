@@ -552,6 +552,8 @@ async def security_headers(request: Request, call_next):
 # Wallet sign-in + Hyperliquid agent approval (local SQLite, no Supabase).
 from wallet_api import router as wallet_router
 app.include_router(wallet_router)
+import email_login
+app.include_router(email_login.router)
 from execution_api import router as execution_router
 app.include_router(execution_router)
 from position_api import router as position_router
@@ -975,7 +977,7 @@ if LOCAL_ADMIN_MODE:
 
 
 def wallet_user(address: str, plan: str = "regular") -> dict:
-    """A signed-in wallet. Every signed-in wallet gets the full data view
+    """A signed-in wallet or email account (``acct_…``). Everyone signed in gets the full data view
     (trade prices, live tickets); ``plan`` ('regular' | 'pro', stored per wallet)
     additionally decides who sees the strategy thesis and execution parameters."""
     return {
@@ -998,7 +1000,8 @@ async def request_can_view_rules(request: Request) -> bool:
 async def request_verified_user(request: Request) -> Any | None:
     """Return the signed-in user, or None (anonymous, free tier). Fails closed.
 
-    Users sign in with their wallet (EIP-4361, see wallet_api); the session is an
+    Users sign in with their wallet (EIP-4361, see wallet_api) or an emailed code
+    (see email_login); the session is an
     httpOnly cookie. QUENTRA_LOCAL_ADMIN=1 bypasses this for local development.
     """
     if LOCAL_ADMIN_MODE:
@@ -1020,12 +1023,15 @@ async def request_has_authenticated_user(request: Request) -> bool:
 
 
 async def request_is_admin(request: Request) -> bool:
-    """Operator of this server: a wallet listed in QUENTRA_ADMIN_WALLETS. Being
-    signed in, or on the Pro plan, is not enough."""
+    """Operator of this server: a wallet listed in QUENTRA_ADMIN_WALLETS, in a session signed
+    with that wallet. Being signed in, on the Pro plan, or in by email is not enough."""
     user = await request_verified_user(request)
     if user is None:
         return False
-    return LOCAL_ADMIN_MODE or str(user.get("address") or "").lower() in security.admin_wallets()
+    if LOCAL_ADMIN_MODE:
+        return True
+    from wallet_api import session_scope
+    return session_scope(request) == "full" and str(user.get("address") or "").lower() in security.admin_wallets()
 
 
 async def require_admin(request: Request) -> None:
@@ -1035,8 +1041,11 @@ async def require_admin(request: Request) -> None:
     require_same_origin(request)
     if not await request_has_authenticated_user(request):
         raise HTTPException(status_code=401, detail="Authentication required")
-    if session_scope(request) == "linked":
+    scope = session_scope(request)
+    if scope == "linked":
         raise HTTPException(status_code=403, detail="This device is linked for viewing only")
+    if scope == "email":
+        raise HTTPException(status_code=403, detail="Signing in with email is view-only. Sign in with your wallet.")
     if not await request_is_admin(request):
         raise HTTPException(status_code=403, detail="Admin access required")
 

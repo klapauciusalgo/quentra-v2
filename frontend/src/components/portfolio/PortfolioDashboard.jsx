@@ -4,6 +4,7 @@ import { shortAddress } from '../../utils/wallet';
 import { fetchLivePortfolio, setPositionTpsl, closePosition, closeEveryPosition, getTradeInfo, setLeverage, placeOrder } from '../../utils/walletApi';
 import { Card, Pill, tint } from './ui';
 import WalletConnectCard from './WalletConnectCard';
+import { useAuth } from '../../context/AuthContext';
 import NetworkSwitch from './NetworkSwitch';
 import PortfolioKpis from './PortfolioKpis';
 import EquityCurveCard from './EquityCurveCard';
@@ -126,7 +127,10 @@ export default function PortfolioDashboard() {
   const demo = useMemo(() => demoPortfolio(), []);
   const [session, setSession] = useState(null);
   const connected = Boolean(session?.address);
-  const viewOnly = session?.scope === 'linked'; // a phone linked with a code: the server refuses every change
+  // A phone linked with a code, or an email sign-in: the server refuses every change.
+  const byEmail = connected && session.scope === 'email';
+  const viewOnly = byEmail || session?.scope === 'linked';
+  const { openAuthModal } = useAuth();
   const agentActive = !viewOnly && session?.agent?.status === 'active' && session.agent.on_chain !== false;
   const live = useLivePortfolio(session?.address || null, session?.network);
 
@@ -191,6 +195,7 @@ export default function PortfolioDashboard() {
     live.patchPositions(shownPositions.current);
   }, [live.patchPositions]);
   const tradeDisabledReason = !connected ? 'Connect a Hyperliquid wallet (below) to trade BTC and ETH from Quentra.'
+    : byEmail ? 'You are signed in with email, which is view-only. Sign in with your wallet to trade.'
     : viewOnly ? 'This phone is view-only. Trade from the browser where your wallet is.'
     : isDemo ? 'Your Hyperliquid account could not be loaded, so trading is paused. Try Refresh.'
     : 'Approve the trading agent in the wallet card to place orders. You can preview an order meanwhile.';
@@ -224,7 +229,14 @@ export default function PortfolioDashboard() {
         {!waiting && <StatusBanner isDemo={isDemo} connected={connected} live={live} />}
       </header>
 
-      {viewOnly && (
+      {byEmail && (
+        <div role="note" className="rounded-2xl px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 text-[12px] text-apple-muted leading-snug" style={{ background: tint('--apple-blue', 8) }}>
+          <p className="min-w-0 flex-1 basis-[260px]"><b className="text-apple-text">Email sign-in is view-only.</b> Your positions, orders and automation update here. To trade or change settings, sign in with your wallet.</p>
+          <button type="button" onClick={() => openAuthModal('/app/portfolio')}
+            className="min-h-[36px] px-4 rounded-full text-[12px] font-semibold text-white bg-apple-blue hover:bg-blue-600 transition-colors cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-apple-blue">Sign in with wallet</button>
+        </div>
+      )}
+      {viewOnly && !byEmail && (
         <p role="note" className="rounded-2xl px-3.5 py-2.5 text-[12px] text-apple-muted leading-snug" style={{ background: tint('--apple-blue', 8) }}>
           <b className="text-apple-text">This phone is view-only.</b> Your positions, orders and automation update here. To trade or change settings, use the browser where your wallet is.
         </p>

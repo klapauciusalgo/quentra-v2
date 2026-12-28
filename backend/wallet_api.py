@@ -22,6 +22,9 @@ Phones usually have no wallet in the browser, so a signed-in browser can link on
 with a single-use code (POST /link/start, /link/redeem). A linked session is
 view-only: see require_session.
 
+Signing in with an emailed code is in email_login; those sessions (scope 'email')
+are view-only too, and have no wallet until one is connected.
+
 The same session signs the user in to the whole terminal: the cookie is scoped
 to /api so every API call carries it (main.request_verified_user reads it).
 Sign-in endpoints are rate limited per client IP.
@@ -43,16 +46,18 @@ import hl_signing
 import security
 from hl_signing import SigningUnavailable
 from hyperliquid_info import normalize_address
-from wallet_store import LINK_CODE_TTL_S, LINKED_TTL_S, SESSION_TTL_S, WalletStore
+import mailer
+from wallet_store import LINK_CODE_TTL_S, LINKED_TTL_S, SESSION_TTL_S, WalletStore, is_account
 
 COOKIE = "quentra_wallet"
 COOKIE_PATH = "/api"
 LEGACY_COOKIE_PATH = "/api/wallet"  # sessions issued before the terminal-wide login
 # (requests, seconds) per client IP
 RATE_LIMITS = {"challenge": (20, 60), "verify": (10, 60), "agent": (10, 60), "portfolio": (60, 60),
-               "trade": (60, 60), "link": (10, 60), "push": (30, 60), "widget": (60, 60)}
+               "trade": (60, 60), "link": (10, 60), "push": (30, 60), "widget": (60, 60),
+               "email": (5, 60), "email_verify": (10, 60)}
 PENDING_TTL_S = 15 * 60
-# What a linked phone may change: its own notifications, and signing out.
+# What a linked phone or an email session may change: its own notifications, and signing out.
 _LINKED_WRITES = ("/api/wallet/push", "/api/wallet/logout-all")
 _HEX_SIG = re.compile(r"^0x[0-9a-fA-F]{130}$")
 
@@ -62,6 +67,8 @@ _store: Optional[WalletStore] = None
 _transport: Optional[httpx.AsyncBaseTransport] = None  # tests inject a MockTransport
 # Called as fn(address, token_hash) when a session ends; one of the two is None.
 logout_hooks: list = []
+# Called as fn(account_id, address) when an email account is connected to a wallet.
+link_hooks: list = []
 
 
 def store() -> WalletStore:
@@ -112,7 +119,7 @@ def rate_limit(request: Request, bucket: str) -> None:
     limit, window = RATE_LIMITS[bucket]
     retry = security.limiter.hit(bucket, client_ip(request), limit, window)
     if retry:
-        what = "sign-in attempts" if bucket in ("challenge", "verify") else "requests"
+        what = "sign-in attempts" if bucket in ("challenge", "verify", "email", "email_verify") else "requests"
         raise HTTPException(status_code=429, detail=f"Too many {what}. Wait a minute and try again.",
                             headers={"Retry-After": str(retry)})
 
@@ -161,28 +168,42 @@ def _session_address(request: Request) -> Optional[str]:
 
 
 def session_address(request: Request) -> Optional[str]:
-    """Signed-in wallet for this request (lower-case), or None."""
+    """Signed-in wallet (lower-case) or email account id for this request, or None."""
     return _session_address(request)
 
 
 def session_scope(request: Request) -> Optional[str]:
-    """'full' (signed with the wallet), 'linked' (view-only phone) or None."""
+    """'full' (signed with the wallet), 'linked' (view-only phone), 'email' (view-only) or None."""
     session = store().session(session_token(request))
     return session["scope"] if session else None
 
 
 def require_session(request: Request) -> str:
-    """Signed-in wallet, or 401. A linked phone can read everything but is refused
-    every change except its notifications: deny by default, for all routers."""
+    """Signed-in wallet, or 401. Only a session signed with the wallet may change things: linked
+    phones and email sessions are refused every write except their notifications. An email account
+    without a wallet reaches nothing but those (and gets its id): deny by default, for all routers."""
     require_same_origin(request)
     session = store().session(session_token(request))
     if not session:
         raise HTTPException(status_code=401, detail="Connect and sign in with your wallet first")
     path = request.url.path
-    if (session["scope"] != "full" and request.method not in ("GET", "HEAD")
-            and not any(path == p or path.startswith(p + "/") for p in _LINKED_WRITES)):
+    own = any(path == p or path.startswith(p + "/") for p in _LINKED_WRITES)
+    if is_account(session["address"]) and not own:
+        raise HTTPException(status_code=403, detail="Connect your wallet to use this.")
+    if session["scope"] != "full" and request.method not in ("GET", "HEAD") and not own:
+        if session["scope"] == "email":
+            raise HTTPException(status_code=403, detail="You are signed in with email, which is view-only. Sign in with your wallet to trade.")
         raise HTTPException(status_code=403, detail="This device is linked for viewing only. Trade from the browser where your wallet is.")
     return session["address"]
+
+
+def start_session(request: Request, response: Response, owner: str, ttl_s: int, scope: str) -> None:
+    """Every sign-in gets a fresh token (no session fixation); the session this browser held ends."""
+    store().delete_session(session_token(request))
+    token = store().create_session(owner, ttl_s=ttl_s, scope=scope)
+    response.delete_cookie(COOKIE, path=LEGACY_COOKIE_PATH)
+    response.set_cookie(COOKIE, token, max_age=ttl_s, httponly=True, samesite="strict",
+                        secure=_is_https(request), path=COOKIE_PATH)
 
 
 def _ended(address: Optional[str] = None, token_hash: Optional[str] = None) -> None:
@@ -237,6 +258,8 @@ class VerifyIn(BaseModel):
     address: str
     nonce: str = Field(min_length=8, max_length=64)
     signature: str
+    # The email shown to the user when they chose to connect it to this wallet.
+    link_email: Optional[str] = Field(default=None, max_length=254)
 
 
 class PrepareIn(BaseModel):
@@ -273,7 +296,7 @@ async def wallet_config(request: Request):
     net = request_network(request)
     return {"network": net, "default_network": network(), "app_url": hl_signing.NETWORKS[net]["app"],
             "signing_available": hl_signing.signing_available(), "agent_name": hl_signing.AGENT_NAME,
-            "networks": _networks_view()}
+            "networks": _networks_view(), "email_sign_in": mailer.configured()}
 
 
 @router.post("/challenge")
@@ -311,14 +334,33 @@ async def wallet_verify(body: VerifyIn, request: Request, response: Response):
         raise HTTPException(status_code=401, detail=str(exc)) from exc
     if signer != address:
         raise HTTPException(status_code=401, detail="Signature does not match this wallet")
-    # A new sign-in always gets a fresh token (no session fixation); any older
-    # session this browser held is ended.
-    store().delete_session(session_token(request))
-    token = store().create_session(address)
-    response.delete_cookie(COOKIE, path=LEGACY_COOKIE_PATH)
-    response.set_cookie(COOKIE, token, max_age=SESSION_TTL_S, httponly=True, samesite="strict",
-                        secure=_is_https(request), path=COOKIE_PATH)
+    if body.link_email:
+        _link_email(request, address, body.link_email)
+    start_session(request, response, address, SESSION_TTL_S, "full")
     return {"address": address}
+
+
+def _link_email(request: Request, address: str, email: str) -> None:
+    """Connect the email this browser is signed in with. The client names it, so a wallet is
+    never tied to an account other than the one its owner saw on screen."""
+    session = store().session(session_token(request))
+    account = store().account_of(session["address"]) if session and session["scope"] == "email" else None
+    if not account or account["email"] != email.strip().lower():
+        raise HTTPException(status_code=409, detail="Your email session has ended. Sign in with your email again, then connect the wallet.")
+    connect_account(account["id"], address)
+
+
+def connect_account(account_id: str, address: str) -> None:
+    """Tie an email account to a wallet. Both must have been proven by the caller."""
+    try:
+        ended = store().link_email(account_id, address)
+    except ValueError as exc:
+        raise HTTPException(status_code=409, detail="This wallet or email is already connected to another account. "
+                                                    "Sign in with the wallet and disconnect the old email first.") from exc
+    for hook in link_hooks:
+        hook(account_id, address)
+    for token_hash in ended:
+        _ended(token_hash=token_hash)
 
 
 @router.post("/link/start")
@@ -349,10 +391,7 @@ async def link_redeem(body: LinkIn, request: Request, response: Response):
     require_same_origin(request)
     rate_limit(request, "link")
     address = take_code(body.code)
-    store().delete_session(session_token(request))
-    token = store().create_session(address, ttl_s=LINKED_TTL_S, scope="linked")
-    response.set_cookie(COOKIE, token, max_age=LINKED_TTL_S, httponly=True, samesite="strict",
-                        secure=_is_https(request), path=COOKIE_PATH)
+    start_session(request, response, address, LINKED_TTL_S, "linked")
     return {"address": address, "scope": "linked"}
 
 
@@ -362,21 +401,26 @@ async def wallet_me(request: Request, response: Response, verify: bool = False):
     address = session["address"] if session else None
     net = network_for(address)
     if not address:
-        return {"address": None, "network": net, "agent": None, "plan": None, "networks": _networks_view()}
+        return {"address": None, "email_sign_in": mailer.configured(), "network": net, "agent": None, "plan": None, "networks": _networks_view()}
     # Sessions issued before the terminal-wide login had their cookie scoped to
     # /api/wallet only; re-issue the same token for /api so it covers the app.
     response.set_cookie(COOKIE, session_token(request), max_age=max(1, int(session["expires_at"] - time.time())), httponly=True,
                         samesite="strict", secure=_is_https(request), path=COOKIE_PATH)
+    plan = store().plan(address)
+    account = store().account_of(address) if session["scope"] in ("full", "email") else None
+    mail = {"email_sign_in": mailer.configured(), "account_id": account["id"] if account else None, "email": account["email"] if account else None}
+    if is_account(address):
+        return {"address": None, **mail, "scope": session["scope"], "network": net, "agent": None, "plan": plan,
+                "networks": _networks_view()}
     agent = store().active_agent(address, net) or store().pending_agent(address, net)
     view = _agent_view(agent)
-    plan = store().plan(address)
     if verify and view and view["status"] == "active":
         # Confirm Hyperliquid still lists the agent (it can be removed from their UI).
         rows = await _hl_post("/info", {"type": "extraAgents", "user": address}, net)
         match = next((r for r in rows or [] if str(r.get("address", "")).lower() == view["agent_address"].lower()), None)
         view["on_chain"] = match is not None
         view["valid_until"] = match.get("validUntil") if match else None
-    return {"address": address, "scope": session["scope"], "network": net, "agent": view, "plan": plan, "networks": _networks_view(address)}
+    return {"address": address, **mail, "scope": session["scope"], "network": net, "agent": view, "plan": plan, "networks": _networks_view(address)}
 
 
 @router.put("/network")

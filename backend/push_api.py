@@ -55,6 +55,13 @@ def _signed_out(address: Optional[str], token_hash: Optional[str]) -> None:
 wallet_api.logout_hooks.append(_signed_out)
 
 
+def _email_connected(account_id: str, address: str) -> None:
+    service().store.move_prefs(account_id, address)
+
+
+wallet_api.link_hooks.append(_email_connected)
+
+
 class Keys(BaseModel):
     p256dh: str = Field(max_length=200)
     auth: str = Field(max_length=100)

@@ -41,7 +41,7 @@ test('simulation failures do not fabricate proprietary execution signals', () =>
 test('terminal sign-in is the wallet session (no external identity provider)', () => {
   assert.doesNotMatch(authSource, /supabase/i);
   assert.match(authSource, /walletMe\(/);
-  assert.match(authSource, /signInWithWallet\(provider\)/);
+  assert.match(authSource, /signInWithWallet\(provider, linkEmail\)/);
   assert.match(authSource, /isAuthenticated: Boolean\(user\)/);
   // switching wallet accounts ends the session
   assert.match(authSource, /'accountsChanged'/);

@@ -30,7 +30,7 @@ test('locked view shows parameter names with lock chips and never values', () =>
 test('upgrade explainer: copy address, reach out on X, check status', () => {
   assert.match(upgrade, /https:\/\/x\.com\/i_setyawans/);
   assert.match(upgrade, /handle: 'i_setyawans'/);
-  assert.match(upgrade, /navigator\.clipboard\.writeText\(address\)/);
+  assert.match(upgrade, /navigator\.clipboard\.writeText\(account\)/);
   assert.match(upgrade, /Check my status/);
   assert.match(upgrade, /rel="noopener noreferrer"/);
 });

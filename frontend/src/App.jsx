@@ -1203,7 +1203,7 @@ function TradingApp() {
           orders: orderActivity,
           unreadOrders: unreadOrderCount,
           onOpenOrder: () => { setActiveView('portfolio'); window.scrollTo({ top: 0, behavior: 'smooth' }); },
-          onOpenSettings: user?.address ? () => setIsPushSettingsOpen(true) : undefined,
+          onOpenSettings: user?.address || user?.provider === 'email' ? () => setIsPushSettingsOpen(true) : undefined,
         }}
         onGoToLanding={handleGoToLanding}
         selectedAsset={selectedAsset}

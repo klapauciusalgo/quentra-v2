@@ -29,7 +29,7 @@ function Step({ n, title, children, done }) {
 
 /**
  * "Upgrade to Pro" explainer. There is no in-app payment yet: the user sends
- * their wallet address to the operator on X, who sets the wallet's plan
+ * their wallet address (or account email) to the operator on X, who sets the wallet's plan
  * (backend/manage_plans.py). Pro then applies on the next request.
  */
 export default function UpgradeModal() {
@@ -39,6 +39,10 @@ export default function UpgradeModal() {
   const [status, setStatus] = useState(null); // null | 'still-regular' | 'error'
   const dialogRef = useRef(null);
   const address = user?.address || '';
+  // What the operator needs to find the account (backend/manage_plans.py takes either).
+  const account = address || user?.email || '';
+  const noun = address || !user ? 'wallet' : 'account';
+  const short = address ? shortAddress(address) : account;
 
   useEffect(() => {
     if (!isUpgradeOpen) return undefined;
@@ -53,10 +57,10 @@ export default function UpgradeModal() {
 
   const copy = async () => {
     try {
-      await navigator.clipboard.writeText(address);
+      await navigator.clipboard.writeText(account);
     } catch {
       const el = document.createElement('textarea');
-      el.value = address; document.body.appendChild(el); el.select();
+      el.value = account; document.body.appendChild(el); el.select();
       try { document.execCommand('copy'); } finally { el.remove(); }
     }
     setCopied(true);
@@ -108,7 +112,7 @@ export default function UpgradeModal() {
             <div role="status" className="rounded-2xl p-4 bg-apple-green/10 border border-apple-green/25 flex gap-3 items-start">
               <span className="w-7 h-7 rounded-full bg-apple-green text-white grid place-items-center shrink-0"><Check className="w-4 h-4" strokeWidth={3} /></span>
               <div>
-                <div className="text-[13px] font-semibold">Pro is active on this wallet</div>
+                <div className="text-[13px] font-semibold">Pro is active on this {noun}</div>
                 <p className="text-[12px] text-apple-muted mt-0.5">Strategy logic, execution parameters and the leverage calculator are unlocked.</p>
                 <button type="button" onClick={closeUpgrade}
                   className="mt-3 min-h-[36px] px-4 rounded-xl text-[12px] font-semibold text-white bg-apple-green hover:brightness-105 cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-apple-green">
@@ -138,13 +142,13 @@ export default function UpgradeModal() {
               <div>
                 <div className="text-[10px] font-semibold uppercase tracking-[0.08em] text-apple-dim mb-3">How to get Pro</div>
                 <ol className="space-y-4">
-                  <Step n={1} title="Copy your wallet address" done={copied}>
+                  <Step n={1} title={address || !user ? 'Copy your wallet address' : 'Copy your account email'} done={copied}>
                     <div className="flex items-center gap-2 rounded-xl pl-3 pr-1.5 py-1.5 bg-black/[0.035] dark:bg-white/[0.05] border border-black/[0.06] dark:border-white/[0.08]">
-                      <span className="flex-1 min-w-0 font-mono text-[12px] text-apple-text truncate" title={address}>
-                        <span className="sm:hidden">{shortAddress(address)}</span>
-                        <span className="hidden sm:inline">{address}</span>
+                      <span className="flex-1 min-w-0 font-mono text-[12px] text-apple-text truncate" title={account}>
+                        <span className="sm:hidden">{short}</span>
+                        <span className="hidden sm:inline">{account}</span>
                       </span>
-                      <button type="button" onClick={copy} disabled={!address}
+                      <button type="button" onClick={copy} disabled={!account}
                         className="shrink-0 inline-flex items-center gap-1.5 min-h-[32px] px-3 rounded-lg text-[12px] font-semibold text-apple-text bg-white dark:bg-white/[0.08] border border-black/[0.08] dark:border-white/[0.1] hover:bg-black/[0.03] dark:hover:bg-white/[0.12] transition-colors cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-apple-blue disabled:opacity-50">
                         {copied ? <Check className="w-3.5 h-3.5 text-apple-green" /> : <Copy className="w-3.5 h-3.5" />}
                         {copied ? 'Copied' : 'Copy'}
@@ -160,9 +164,9 @@ export default function UpgradeModal() {
                       Message @{PRO_CONTACT.handle}
                       <ArrowUpRight className="w-3.5 h-3.5 opacity-70" aria-hidden="true" />
                     </a>
-                    <p className="text-[11px] text-apple-muted mt-1.5">Include the address so Pro can be switched on for the right wallet.</p>
+                    <p className="text-[11px] text-apple-muted mt-1.5">Include it so Pro can be switched on for the right {noun}.</p>
                   </Step>
-                  <Step n={3} title="Pro switches on for this wallet">
+                  <Step n={3} title={`Pro switches on for this ${noun}`}>
                     <p className="text-[11px] text-apple-muted leading-snug">No new sign-in needed. Once you get a reply, check your status:</p>
                     <button type="button" onClick={check} disabled={checking}
                       className="mt-2 inline-flex items-center gap-1.5 min-h-[36px] px-3.5 rounded-xl text-[12px] font-semibold text-apple-blue bg-apple-blue/10 hover:bg-apple-blue/15 transition-colors cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-apple-blue disabled:opacity-60">
@@ -170,7 +174,7 @@ export default function UpgradeModal() {
                       {checking ? 'Checking…' : 'Check my status'}
                     </button>
                     {status === 'still-regular' && (
-                      <p role="status" className="text-[11px] text-apple-muted mt-1.5">Still on Regular. Pro has not been switched on for this wallet yet.</p>
+                      <p role="status" className="text-[11px] text-apple-muted mt-1.5">Still on Regular. Pro has not been switched on for this {noun} yet.</p>
                     )}
                     {status === 'error' && (
                       <p role="alert" className="text-[11px] text-apple-red mt-1.5">Could not check right now. Try again in a moment.</p>
@@ -181,7 +185,7 @@ export default function UpgradeModal() {
 
               <div className="flex items-center gap-2 pt-4 border-t border-black/[0.06] dark:border-white/[0.08] text-[11px] text-apple-dim">
                 <LockKeyhole className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                <span>Your plan: <b className="text-apple-text font-semibold">Regular</b>{address ? <> · {shortAddress(address)}</> : null} · In-app payment is coming soon.</span>
+                <span>Your plan: <b className="text-apple-text font-semibold">Regular</b>{account ? <> · {short}</> : null} · In-app payment is coming soon.</span>
               </div>
             </>
           )}

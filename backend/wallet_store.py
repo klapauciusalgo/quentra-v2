@@ -2,6 +2,8 @@
 
 * Session tokens are random 256-bit values; only their SHA-256 is stored.
 * Sign-in nonces are single-use and expire.
+* Email sign-in codes are single-use, expire, and are stored only as a hash salted
+  with a secret that stays in the browser that asked for the code.
 * Agent private keys are encrypted with Fernet (AES-128-CBC + HMAC-SHA256).
   The master key lives outside the database: ``QUENTRA_AGENT_MASTER_KEY`` or
   ``runtime/secrets/agent_master.key`` (created with mode 0600 on first use).
@@ -10,6 +12,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import os
 import secrets
 import sqlite3
@@ -27,7 +30,12 @@ SESSION_TTL_S = 7 * 24 * 3600
 LINKED_TTL_S = 90 * 24 * 3600   # view-only phone sessions
 WIDGET_TTL_S = 90 * 24 * 3600   # home-screen widgets; renewed while the widget is in use
 # Browser sessions. A 'widget' token is not one: it opens only the widget's own endpoint.
-BROWSER_SCOPES = ("full", "linked")
+BROWSER_SCOPES = ("full", "linked", "email")
+EMAIL_TTL_S = 30 * 24 * 3600    # view-only sessions opened with an email code
+EMAIL_CODE_TTL_S = 10 * 60
+EMAIL_CODE_TRIES = 5
+# Owner id of an email account that has no wallet; stands where wallets have their address.
+ACCOUNT_PREFIX = "acct_"
 LINK_CODE_TTL_S = 10 * 60
 LINK_ALPHABET = "23456789ABCDEFGHJKMNPQRSTVWXYZ"  # no 0/O, 1/I/L, U
 MAX_SESSIONS_PER_WALLET = 10
@@ -76,7 +84,28 @@ CREATE TABLE IF NOT EXISTS wallet_networks (
     network TEXT NOT NULL,
     updated_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS email_accounts (
+    id TEXT PRIMARY KEY,
+    email TEXT NOT NULL UNIQUE,
+    wallet TEXT UNIQUE,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS email_codes (
+    challenge_hash TEXT PRIMARY KEY,
+    email TEXT NOT NULL,
+    code_hash TEXT NOT NULL,
+    client TEXT NOT NULL,
+    tries_left INTEGER NOT NULL,
+    sent_at REAL NOT NULL,
+    failed INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS email_codes_sent ON email_codes (sent_at);
 """
+
+
+def is_account(owner: Optional[str]) -> bool:
+    """An email account without a wallet (as opposed to a wallet address)."""
+    return bool(owner) and owner.startswith(ACCOUNT_PREFIX)
 
 
 def _hash(token: str) -> str:
@@ -95,6 +124,7 @@ class WalletStore:
         with self._conn() as c:
             c.executescript(SCHEMA)
             # 'full': signed with the wallet. 'linked': a phone paired with a code, view-only.
+            # 'email': signed in with an emailed code, view-only.
             if "scope" not in {r["name"] for r in c.execute("PRAGMA table_info(sessions)")}:
                 c.execute("ALTER TABLE sessions ADD COLUMN scope TEXT NOT NULL DEFAULT 'full'")
         try:
@@ -219,6 +249,81 @@ class WalletStore:
         with self._conn() as c:
             return c.execute("SELECT 1 FROM link_codes WHERE address = ? AND expires_at >= ?",
                              (address, time.time())).fetchone() is not None
+
+    # ------------------------------------------------------- email sign-in
+    def email_codes_sent(self, email: str, client: str, now: float) -> dict:
+        """How many codes went out lately. Failed sends count too, except for `last`."""
+        with self._conn() as c:
+            row = c.execute(
+                "SELECT COUNT(*) AS all_day, COALESCE(SUM(email = :e), 0) AS day, "
+                "COALESCE(SUM(email = :e AND sent_at > :h), 0) AS hour, "
+                "COALESCE(SUM(client = :c AND sent_at > :h), 0) AS client_hour, "
+                "MAX(CASE WHEN email = :e AND NOT failed THEN sent_at END) AS last "
+                "FROM email_codes WHERE sent_at > :d",
+                {"e": email, "c": client, "h": now - 3600, "d": now - 24 * 3600}).fetchone()
+        return dict(row)
+
+    def put_email_code(self, challenge: str, email: str, code: str, client: str, now: float) -> None:
+        with self._lock, self._conn() as c:
+            c.execute("DELETE FROM email_codes WHERE sent_at < ?", (now - 24 * 3600,))
+            c.execute("INSERT INTO email_codes VALUES (?, ?, ?, ?, ?, ?, 0)",
+                      (_hash(challenge), email, _hash(f"{challenge}:{code}"), client, EMAIL_CODE_TRIES, now))
+
+    def fail_email_code(self, challenge: str) -> None:
+        """The email did not go out: the code is void but still counts towards the limits."""
+        with self._lock, self._conn() as c:
+            c.execute("UPDATE email_codes SET failed = 1, tries_left = 0 WHERE challenge_hash = ?", (_hash(challenge),))
+
+    def take_email_code(self, challenge: str, code: str) -> tuple[Optional[str], int]:
+        """(email, 0) when right, and the code is spent; else (None, tries left)."""
+        key = _hash(challenge)
+        with self._lock, self._conn() as c:
+            row = c.execute("SELECT * FROM email_codes WHERE challenge_hash = ?", (key,)).fetchone()
+            if not row or row["tries_left"] <= 0 or row["sent_at"] + EMAIL_CODE_TTL_S < time.time():
+                return None, 0
+            right = hmac.compare_digest(row["code_hash"], _hash(f"{challenge}:{code}"))
+            left = 0 if right else row["tries_left"] - 1
+            c.execute("UPDATE email_codes SET tries_left = ? WHERE challenge_hash = ?", (left, key))
+            if right:  # older codes for this address are void as well
+                c.execute("UPDATE email_codes SET tries_left = 0 WHERE email = ?", (row["email"],))
+        return (row["email"], 0) if right else (None, left)
+
+    def email_account(self, email: str, create: bool = False) -> Optional[dict]:
+        with self._lock, self._conn() as c:
+            if create:
+                c.execute("INSERT INTO email_accounts VALUES (?, ?, NULL, ?) ON CONFLICT(email) DO NOTHING",
+                          (ACCOUNT_PREFIX + secrets.token_hex(12), email, time.time()))
+            row = c.execute("SELECT * FROM email_accounts WHERE email = ?", (email,)).fetchone()
+        return dict(row) if row else None
+
+    def account_of(self, owner: str) -> Optional[dict]:
+        """The email account behind an account id or a wallet."""
+        with self._conn() as c:
+            row = c.execute(f"SELECT * FROM email_accounts WHERE {'id' if is_account(owner) else 'wallet'} = ?", (owner,)).fetchone()
+        return dict(row) if row else None
+
+    def link_email(self, account_id: str, wallet: str) -> list[str]:
+        """Connect an account to a wallet; a Pro plan moves along. Every email session of the
+        account ends. Returns their token hashes; ValueError when either side is taken."""
+        with self._lock, self._conn() as c:
+            taken = c.execute("SELECT 1 FROM email_accounts WHERE wallet = ? AND id != ?", (wallet, account_id)).fetchone()
+            if taken or not c.execute("UPDATE email_accounts SET wallet = ? WHERE id = ? AND (wallet IS NULL OR wallet = ?)",
+                                      (wallet, account_id, wallet)).rowcount:
+                raise ValueError("already linked")
+            c.execute("INSERT INTO wallet_plans SELECT ?, plan, note, updated_at FROM wallet_plans WHERE address = ? "
+                      "ON CONFLICT(address) DO NOTHING", (wallet, account_id))
+            c.execute("DELETE FROM wallet_plans WHERE address = ?", (account_id,))
+            ended = [r["token_hash"] for r in c.execute("SELECT token_hash FROM sessions WHERE address = ?", (account_id,))]
+            c.execute("DELETE FROM sessions WHERE address = ?", (account_id,))
+        return ended
+
+    def unlink_email(self, wallet: str) -> list[str]:
+        """Disconnect the email from a wallet; returns the token hashes of the sessions it had open."""
+        with self._lock, self._conn() as c:
+            c.execute("UPDATE email_accounts SET wallet = NULL WHERE wallet = ?", (wallet,))
+            ended = [r["token_hash"] for r in c.execute("SELECT token_hash FROM sessions WHERE address = ? AND scope = 'email'", (wallet,))]
+            c.execute("DELETE FROM sessions WHERE address = ? AND scope = 'email'", (wallet,))
+        return ended
 
     # ---------------------------------------------------------------- plans
     def plan(self, address: str) -> str:

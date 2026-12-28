@@ -27,14 +27,21 @@ export const walletLogout = () => call('/logout', { method: 'POST' });
 export const walletLogoutAll = () => call('/logout-all', { method: 'POST' });
 export const revokeAgent = () => call('/agent/revoke', { method: 'POST' });
 
-/** Step 1: connect + sign the sign-in message. Returns the signed-in address. */
-export async function signInWithWallet(provider) {
+/** Step 1: connect + sign the sign-in message. Returns the signed-in address.
+ *  `linkEmail`: the email of the current email session, to connect it to this wallet. */
+export async function signInWithWallet(provider, linkEmail = null) {
   const address = await requestAccount(provider);
   const chainId = await currentChainId(provider);
   const { message, nonce } = await call('/challenge', { method: 'POST', body: { address, chain_id: chainId } });
   const signature = await personalSign(provider, address, message);
-  return (await call('/verify', { method: 'POST', body: { address, nonce, signature } })).address;
+  return (await call('/verify', { method: 'POST', body: { address, nonce, signature, link_email: linkEmail || undefined } })).address;
 }
+
+// Email sign-in: a code goes to the address; `challenge` ties it to this browser.
+export const startEmail = (email) => call('/email/start', { method: 'POST', body: { email } });
+/** `connect`: add the email to the signed-in wallet instead of signing in by email. */
+export const verifyEmailCode = (challenge, code, connect = false) => call('/email/verify', { method: 'POST', body: { challenge, code, connect } });
+export const removeEmail = () => call('/email', { method: 'DELETE' });
 
 /** Step 2: approve Quentra's agent wallet on Hyperliquid (trade-only, no withdrawals). */
 export async function approveAgent(provider, address) {

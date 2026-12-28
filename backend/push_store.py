@@ -123,6 +123,12 @@ class PushStore:
                       "updated_at = excluded.updated_at", (address, json.dumps(merged), time.time()))
         return merged
 
+    def move_prefs(self, old: str, new: str) -> None:
+        """An email account got a wallet: its choices apply there, unless the wallet has its own."""
+        with self._lock, self._conn() as c:
+            c.execute("UPDATE OR IGNORE push_prefs SET address = ? WHERE address = ?", (new, old))
+            c.execute("DELETE FROM push_prefs WHERE address = ?", (old,))
+
     # ----------------------------------------------------------------- meta
     def meta(self, key: str) -> Optional[str]:
         with self._conn() as c:

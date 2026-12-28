@@ -80,7 +80,7 @@ function AlgoPicker({ algos, muted, onChange }) {
 
 /** Install the app, turn notifications on for this device, link a phone, choose what to hear about. */
 export default function NotificationSettings({ onClose }) {
-  const { isLinked } = useAuth();
+  const { isViewOnly, user } = useAuth();
   const [data, setData] = useState(null); // { public_key, devices, prefs, algos }
   const [device, setDevice] = useState({ status: 'loading', subscription: null });
   const [busy, setBusy] = useState(false);
@@ -216,11 +216,11 @@ export default function NotificationSettings({ onClose }) {
         </div>
         {note && <p role={note.ok ? 'status' : 'alert'} className={`mt-2.5 text-[12px] ${note.ok ? 'text-apple-green' : 'text-apple-red'}`}>{note.text}</p>}
 
-        {!isLinked && !isStandalone() && platform() === 'desktop' && (
+        {!isViewOnly && !isStandalone() && platform() === 'desktop' && (
           <Section title="On your phone"><LinkPhone /></Section>
         )}
-        {platform() !== 'android' && (
-          <Section title="iPhone widget"><WidgetSetup canLink={!isLinked && platform() === 'desktop'} canRemove={!isLinked} /></Section>
+        {platform() !== 'android' && user?.address && (
+          <Section title="iPhone widget"><WidgetSetup canLink={!isViewOnly && platform() === 'desktop'} canRemove={!isViewOnly} /></Section>
         )}
 
         {data && (

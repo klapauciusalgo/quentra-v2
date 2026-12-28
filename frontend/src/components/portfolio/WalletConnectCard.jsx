@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { getProvider, shortAddress, walletErrorMessage, walletStage } from '../../utils/wallet';
 import { walletConfig, walletMe, walletLogout, revokeAgent, signInWithWallet, approveAgent } from '../../utils/walletApi';
 import { useAuth } from '../../context/AuthContext';
@@ -99,6 +99,17 @@ export default function WalletConnectCard({ onSession, network }) {
       .catch(() => setMe({ address: null }));
   }, [refresh]);
 
+  // Signed in or connected elsewhere on the page (sign-in dialog, account menu).
+  const identity = `${auth.user?.id || ''}:${auth.user?.scope || ''}`;
+  const shownIdentity = useRef(identity);
+  useEffect(() => {
+    if (shownIdentity.current === identity) return;
+    shownIdentity.current = identity;
+    refresh(true).catch(() => {});
+  }, [identity, refresh]);
+  // Signed in by email without a wallet: connecting one here ties it to that email.
+  const emailToLink = auth.isEmail && !auth.user.address ? auth.user.email : null;
+
   // The dashboard switched networks: reload this wallet's agent for the new network.
   useEffect(() => {
     if (network && me?.address && me.network !== network) refresh(true).catch(() => {});
@@ -182,7 +193,7 @@ export default function WalletConnectCard({ onSession, network }) {
         )}
         {stage === 'connect' && (
           <Btn busy={busy === 'connect'} disabled={unavailable} onClick={() => run('connect', async () => {
-            await signInWithWallet(provider); await refresh(); await auth.refreshSession();
+            await signInWithWallet(provider, emailToLink); await refresh(); await auth.refreshSession();
           })}>Connect wallet</Btn>
         )}
         {stage === 'approve' && (
@@ -197,7 +208,7 @@ export default function WalletConnectCard({ onSession, network }) {
         {stage !== 'no-wallet' && (
           <span className="text-[11px] text-apple-dim basis-full">
             {stage === 'connect'
-              ? 'Step 1 asks your wallet to sign a sign-in message. No transaction, no gas.'
+              ? `Step 1 asks your wallet to sign a sign-in message. No transaction, no gas.${emailToLink ? ` The wallet is then connected to ${emailToLink}.` : ''}`
               : 'Step 2 asks your wallet to sign Hyperliquid’s “approve agent” message. No gas; you can revoke it any time.'}
           </span>
         )}

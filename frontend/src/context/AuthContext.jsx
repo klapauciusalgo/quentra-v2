@@ -1,6 +1,7 @@
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import {
   walletMe, walletLogout, walletLogoutAll, signInWithWallet, redeemLink as redeemLinkCode, fetchPush, savePushDevice,
+  verifyEmailCode, removeEmail as removeEmailLink,
 } from '../utils/walletApi';
 import { codeFromHash, disablePush, syncPush } from '../utils/pwa';
 import { getProvider, onWalletsChanged, providerFor, setPreferredWallet, shortAddress, startWalletDiscovery } from '../utils/wallet';
@@ -41,6 +42,24 @@ export const walletUser = (address, plan = 'regular', scope = 'full') => ({
   subscription_status: 'active',
 });
 
+/**
+ * The app's user from GET /me. Someone signed in by email has the wallet connected to that
+ * email as `address`, or none yet; either way the session is view-only.
+ */
+export const sessionUser = (me) => {
+  if (!me?.address && !me?.account_id) return null;
+  const wallet = me.address ? walletUser(me.address, me.plan, me.scope) : null;
+  if (me.scope !== 'email') return { ...wallet, linked_email: me.email || null };
+  return {
+    ...walletUser(me.address || me.account_id, me.plan),
+    address: me.address || null,
+    email: me.email,
+    full_name: me.email,
+    provider: 'email',
+    scope: 'email',
+  };
+};
+
 /** "/app#link=CODE" (scanned from the computer): read once and removed from the address bar. */
 const takeLinkCode = () => {
   if (typeof window === 'undefined') return null;
@@ -64,25 +83,30 @@ export function AuthProvider({ children }) {
   const addressRef = useRef(null);
   const watchRef = useRef(null);
 
-  const applyAddress = useCallback((address, plan, scope) => {
-    addressRef.current = address || null;
-    setUser(address ? walletUser(address, plan, scope) : null);
+  const [emailSignIn, setEmailSignIn] = useState(false); // the server can send sign-in codes
+  const applyUser = useCallback((next) => {
+    // Watched for account switches in the wallet; an email session does not depend on one.
+    addressRef.current = next?.provider === 'wallet' ? next.address : null;
+    setUser(next);
   }, []);
+  const applyAddress = useCallback((address, plan, scope) => applyUser(address ? walletUser(address, plan, scope) : null), [applyUser]);
 
   /** Re-read the server session (the httpOnly cookie is the source of truth). */
   const refreshSession = useCallback(async () => {
     if (LOCAL_ADMIN) return user;
     try {
       const me = await walletMe(false);
-      applyAddress(me?.address, me?.plan, me?.scope);
-      return me?.address ? { address: me.address, plan: me.plan || 'regular' } : null;
+      const next = sessionUser(me);
+      setEmailSignIn(Boolean(me?.email_sign_in));
+      applyUser(next);
+      return next ? { address: next.address, plan: next.plan } : null;
     } catch {
       applyAddress(null);
       return null;
     } finally {
       setIsLoading(false);
     }
-  }, [applyAddress]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [applyAddress, applyUser]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const goToLanding = () => {
     if (typeof window !== 'undefined' && window.location.pathname.startsWith('/app')) {
@@ -147,11 +171,12 @@ export function AuthProvider({ children }) {
   /**
    * Connect the chosen wallet (an EIP-6963 rdns, or 'injected') and sign the
    * EIP-4361 sign-in message. The choice is remembered for later signatures.
+   * `linkEmail`: also connect the email this browser is signed in with.
    */
-  const signIn = useCallback(async (walletId) => {
+  const signIn = useCallback(async (walletId, linkEmail = null) => {
     const provider = walletId ? providerFor(walletId) : getProvider();
     if (!provider) throw new Error('This wallet is not available in this browser');
-    const address = await signInWithWallet(provider);
+    const address = await signInWithWallet(provider, linkEmail);
     if (walletId) setPreferredWallet(walletId);
     watchRef.current?.();
     applyAddress(address);
@@ -159,6 +184,18 @@ export function AuthProvider({ children }) {
     setIsAuthModalOpen(false);
     return address;
   }, [applyAddress, refreshSession]);
+
+  /** Second step of the email sign-in; `connect` adds the email to the signed-in wallet. */
+  const verifyEmail = useCallback(async (challenge, code, connect = false) => {
+    await verifyEmailCode(challenge, code, connect);
+    await refreshSession();
+    setIsAuthModalOpen(false);
+  }, [refreshSession]);
+
+  const removeEmail = useCallback(async () => {
+    await removeEmailLink();
+    await refreshSession();
+  }, [refreshSession]);
 
   /** Phone sign-in with the code shown on a signed-in computer (view-only session). */
   const redeemLink = useCallback(async (code) => {
@@ -170,7 +207,7 @@ export function AuthProvider({ children }) {
   }, [applyAddress, refreshSession]);
 
   // Keep the server's copy of this browser's subscription tied to the current sign-in.
-  const signedInAs = user?.address || null;
+  const signedInAs = LOCAL_ADMIN ? null : user?.id || null;
   useEffect(() => {
     if (signedInAs) syncPush(async () => (await fetchPush()).public_key, savePushDevice).catch(() => {});
   }, [signedInAs]);
@@ -196,6 +233,12 @@ export function AuthProvider({ children }) {
     plan: user?.plan || null,
     isPro: user?.plan === 'pro',
     isLinked: user?.scope === 'linked',
+    isEmail: user?.provider === 'email',
+    // The server refuses every change from these sessions, except notifications.
+    isViewOnly: user?.scope === 'linked' || user?.scope === 'email',
+    emailSignIn,
+    verifyEmail,
+    removeEmail,
     linkCode,
     redeemLink,
     isUpgradeOpen,

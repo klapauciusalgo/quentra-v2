@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { formatPrice, formatPercent, playRetroSound, isAudioEnabled, toggleAudio } from '../utils/formatters';
-import { Volume2, VolumeX, Zap, Sun, Moon, Compass, LogOut, User, ChevronDown, ShieldCheck, BellRing } from 'lucide-react';
+import { Volume2, VolumeX, Zap, Sun, Moon, Compass, LogOut, User, ChevronDown, ShieldCheck, BellRing, Mail, Wallet, X } from 'lucide-react';
 import NotificationBell from './NotificationBell';
 import AlgoSearchBar from './AlgoSearchBar';
 import { useAuth } from '../context/AuthContext';
@@ -19,8 +19,10 @@ export default function Header({
   selectedStrategyId,
   onOpenAlgo,
 }) {
-  const { user, isAuthenticated, logout, logoutEverywhere, openAuthModal, openUpgrade, isPro, isLocalAdmin, isLinked } = useAuth();
+  const { user, isAuthenticated, logout, logoutEverywhere, openAuthModal, openUpgrade, isPro, isLocalAdmin, isLinked, isEmail, emailSignIn, removeEmail } = useAuth();
   const [showUserMenu, setShowUserMenu] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const [menuError, setMenuError] = useState('');
   const userMenuRef = useRef(null);
   const [audioActive, setAudioActive] = useState(true);
   const [priceFlash, setPriceFlash] = useState(null);
@@ -288,10 +290,10 @@ export default function Header({
                           {user?.provider === 'wallet' ? 'Wallet' : user?.provider === 'demo' ? 'Local' : 'Email'}
                         </span>
                       </div>
-                      <p className="text-[11px] text-apple-muted truncate font-mono">{user?.email}</p>
+                      <p className="text-[11px] text-apple-muted truncate font-mono">{isEmail ? (user.address ? `Wallet ${user.address.slice(0, 6)}…${user.address.slice(-4)}` : 'No wallet connected') : user?.email}</p>
                     </div>
 
-                    {user?.provider === 'wallet' && (
+                    {(user?.provider === 'wallet' || isEmail) && (
                       <div className="flex items-center justify-between gap-2 px-1">
                         <div className="flex items-center gap-2">
                           <span className="text-[11px] text-apple-muted">Plan</span>
@@ -317,15 +319,50 @@ export default function Header({
                       <p className="px-1 text-[11px] text-apple-muted leading-snug">This device is linked for viewing and notifications. Trade from the browser where your wallet is.</p>
                     )}
 
+                    {isEmail && (
+                      <p className="px-1 text-[11px] text-apple-muted leading-snug">
+                        {user.address ? 'Email sign-in is view-only. Sign in with your wallet to trade.' : 'Connect your wallet to see your portfolio and trade.'}
+                      </p>
+                    )}
+
+                    {user?.linked_email && (
+                      <div className="px-1">
+                        <div className="flex items-center gap-2">
+                          <Mail className="w-3.5 h-3.5 shrink-0 text-apple-muted" />
+                          <span className="min-w-0 flex-1 truncate text-[11px] text-apple-text" title={user.linked_email}>{user.linked_email}</span>
+                          <button type="button" aria-label={`Disconnect ${user.linked_email}`} title="Disconnect this email" disabled={removing}
+                            onClick={async () => {
+                              if (!window.confirm(`Disconnect ${user.linked_email} from this wallet? Devices signed in with it will be signed out.`)) return;
+                              setRemoving(true); setMenuError('');
+                              try { await removeEmail(); } catch (err) { setMenuError(err.message); } finally { setRemoving(false); }
+                            }}
+                            className="w-7 h-7 shrink-0 grid place-items-center rounded-full text-apple-dim hover:text-apple-red hover:bg-black/[0.05] dark:hover:bg-white/[0.08] cursor-pointer disabled:opacity-50">
+                            <X className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                        {menuError && <p role="alert" className="text-[11px] text-apple-red">{menuError}</p>}
+                      </div>
+                    )}
+
                     <div className="border-t border-apple-border/60 pt-2">
-                      {user?.provider === 'wallet' && signalCenter.onOpenSettings && (
+                      {(isEmail || (emailSignIn && user?.scope === 'full' && user?.provider === 'wallet' && !user.linked_email)) && (
+                        <button
+                          type="button"
+                          onClick={() => { playRetroSound('select'); setShowUserMenu(false); openAuthModal('/app'); }}
+                          className="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-apple-blue hover:bg-apple-blue/10 transition-colors font-medium cursor-pointer"
+                        >
+                          {isEmail ? <Wallet className="w-4 h-4" /> : <Mail className="w-4 h-4" />}
+                          <span>{!isEmail ? 'Add email sign-in' : user.address ? 'Sign in with wallet' : 'Connect wallet'}</span>
+                        </button>
+                      )}
+                      {(user?.provider === 'wallet' || isEmail) && signalCenter.onOpenSettings && (
                         <button
                           type="button"
                           onClick={() => { playRetroSound('select'); setShowUserMenu(false); signalCenter.onOpenSettings(); }}
                           className="w-full flex items-center gap-2 px-2.5 py-2 rounded-xl text-apple-text hover:bg-black/[0.04] dark:hover:bg-white/[0.06] transition-colors font-medium cursor-pointer"
                         >
                           <BellRing className="w-4 h-4" />
-                          <span>{isLinked ? 'Notifications' : 'Notifications and phone'}</span>
+                          <span>{isLinked || isEmail ? 'Notifications' : 'Notifications and phone'}</span>
                         </button>
                       )}
                       <button
@@ -340,7 +377,7 @@ export default function Header({
                         <LogOut className="w-4 h-4" />
                         <span>Sign Out</span>
                       </button>
-                      {user?.provider === 'wallet' && (
+                      {(user?.provider === 'wallet' || isEmail) && (
                         <button
                           type="button"
                           onClick={async () => {

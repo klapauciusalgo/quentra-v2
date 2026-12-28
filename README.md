@@ -1,6 +1,6 @@
 # Quentra
 
-Platform sinyal dan trading kuantitatif untuk **BTCUSDT** dan **ETHUSDT**: katalog algo dengan trade log sejak 2020, chart live, Signal Radar, dashboard Altseason, serta trading manual dan otomatis di **Hyperliquid** lewat login wallet.
+Platform sinyal dan trading kuantitatif untuk **BTCUSDT** dan **ETHUSDT**: katalog algo dengan trade log sejak 2020, chart live, Signal Radar, dashboard Altseason, serta trading manual dan otomatis di **Hyperliquid** lewat login wallet. Pengunjung juga bisa daftar dan login dengan email.
 
 Satu proses FastAPI melayani semuanya: API, WebSocket, dan frontend. Database memakai SQLite lokal yang dibuat otomatis. Tidak perlu API key, database server, atau file `.env`.
 
@@ -139,14 +139,38 @@ Agar tunnel tetap hidup, pakai template [`ops/quentra-local-tunnel.service`](ops
 
 ### Login dan paket Pro
 
-Pengunjung login dengan menandatangani pesan dari wallet browser (misalnya MetaMask atau Rabby). Semua wallet mulai sebagai Regular. Paket Pro, yang membuka tesis strategi dan parameter eksekusi, diberikan dari server dan langsung berlaku:
+Pengunjung login dengan menandatangani pesan dari wallet browser (misalnya MetaMask atau Rabby), atau dengan [kode lewat email](#login-dengan-email) jika diaktifkan. Semua akun mulai sebagai Regular. Paket Pro, yang membuka tesis strategi dan parameter eksekusi, diberikan dari server dan langsung berlaku:
 
 ```bash
 cd ~/quentra/backend
 ../.venv/bin/python manage_plans.py pro 0xALAMAT_WALLET
+../.venv/bin/python manage_plans.py pro orang@example.com        # akun email, setelah login pertama
 ../.venv/bin/python manage_plans.py regular 0xALAMAT_WALLET   # cabut Pro
 ../.venv/bin/python manage_plans.py list
 ```
+
+### Login dengan email
+
+Mati sampai mail server diatur; sebelum itu hanya login wallet yang tampil. Yang dibutuhkan adalah satu akun SMTP:
+
+- **Gmail:** buat akun khusus untuk Quentra (jangan akun pribadi), nyalakan verifikasi 2 langkah, lalu buat *app password* di `myaccount.google.com/apppasswords`. Host `smtp.gmail.com`, port `587`. Gmail membatasi jumlah email per hari.
+- **Domain sendiri (disarankan untuk banyak pengguna):** pakai layanan email transaksional, verifikasi domainnya (SPF dan DKIM), lalu pakai host, user, dan key SMTP dari layanan itu.
+
+```bash
+cd ~/quentra/backend
+../.venv/bin/python manage_email.py setup              # password diketik tanpa tampil di layar
+../.venv/bin/python manage_email.py test anda@example.com
+../.venv/bin/python manage_email.py status             # atau: off, untuk mematikan
+```
+
+Berlaku langsung tanpa restart. Jalankan sebagai user yang sama dengan service.
+
+Yang perlu diketahui:
+
+- Kode 6 digit berlaku 10 menit, sekali pakai, maksimal 5 percobaan, dan hanya di browser yang memintanya. Database hanya menyimpan hash-nya.
+- **Login email hanya untuk melihat** dan mengatur notifikasi. Trading, automation, dan aksi admin selalu butuh login wallet, jadi email yang dibobol tidak bisa membuka order.
+- Pengguna email bisa menyambungkan wallet lewat menu akun, dan pengguna wallet bisa menambah atau melepas email dari menu yang sama. Setelah tersambung, login email menampilkan portfolio wallet itu.
+- Batas pengiriman: 1 kode per menit, 5 per jam, dan 15 per hari untuk tiap alamat; 20 per jam untuk tiap IP; serta batas harian seluruh server (`QUENTRA_EMAIL_DAILY_LIMIT`).
 
 ### Refresh harian Altseason (opsional)
 
@@ -229,6 +253,8 @@ Semua opsional. Tambahkan sebagai baris `Environment=NAMA=nilai` lewat `sudo sys
 | `QUENTRA_AGENT_MASTER_KEY` | dibuat otomatis | Key Fernet untuk mengenkripsi agent wallet, pengganti file di `runtime/secrets/` |
 | `QUENTRA_VAPID_PRIVATE_KEY` | dibuat otomatis | Key push notification, pengganti file di `runtime/secrets/`. Jika berubah, semua perangkat harus menyalakan notifikasi lagi |
 | `QUENTRA_PUSH_CONTACT` | alamat situs | Kontak untuk layanan push (`mailto:` atau `https://`) |
+| `QUENTRA_SMTP_HOST`, `QUENTRA_SMTP_PORT`, `QUENTRA_SMTP_USER`, `QUENTRA_SMTP_PASSWORD`, `QUENTRA_EMAIL_FROM` | dari `manage_email.py setup` | Mail server untuk [login email](#login-dengan-email), pengganti `runtime/secrets/email.json`. Port 465 memakai TLS langsung, port lain wajib STARTTLS |
+| `QUENTRA_EMAIL_DAILY_LIMIT` | `300` | Jumlah kode login yang boleh dikirim dalam 24 jam |
 | `QUENTRA_LOCAL_ADMIN` | `0` | `1` mematikan login dan menganggap semua pengunjung admin. **Jangan dipakai di server publik** |
 | `QUENTRA_ALLOWED_HOSTS` | kosong (semua) | Domain yang boleh dipakai login dan trading, dipisah koma. **Disarankan** jika memakai domain sendiri, misalnya `quentra.example.com` |
 | `QUENTRA_ADMIN_WALLETS` | kosong (tidak ada) | Alamat wallet operator, dipisah koma. Hanya wallet ini yang boleh menutup sinyal algo lewat API. Paket Pro tidak memberi akses ini |
@@ -258,7 +284,7 @@ mv catalogs catalogs.old-$(date +%F)
 sudo systemctl start quentra-local
 ```
 
-**Backup.** Semua data milik server ada di `backend/runtime/` dan tidak ikut ke git. Yang wajib disimpan adalah `wallet.db` (akun, paket, setting automation) dan `secrets/` (key enkripsi). Keduanya harus disimpan bersama: tanpa key, agent wallet di database tidak bisa dibuka.
+**Backup.** Semua data milik server ada di `backend/runtime/` dan tidak ikut ke git. Yang wajib disimpan adalah `wallet.db` (akun, paket, setting automation) dan `secrets/` (key enkripsi, password mail server). Keduanya harus disimpan bersama: tanpa key, agent wallet di database tidak bisa dibuka.
 
 ```bash
 cd ~/quentra/backend/runtime
@@ -267,7 +293,7 @@ sudo systemctl stop quentra-local
 sudo systemctl start quentra-local
 ```
 
-File backup ini rahasia. Folder `secrets/` baru muncul setelah ada agent wallet pertama. Saat service berhenti, automation juga berhenti sebentar.
+File backup ini rahasia. Folder `secrets/` baru muncul setelah ada agent wallet pertama atau mail server diatur. Saat service berhenti, automation juga berhenti sebentar.
 
 **Uninstall.** Tutup dulu posisi automation yang masih terbuka, simpan backup, lalu:
 
@@ -360,7 +386,7 @@ Hapus juga baris Altseason lewat `crontab -e` dan folder `~/quentra`.
    - Efek suara chiptune arcade yang disintesis langsung via Web Audio API browser (klik tombol, select algo, dan dispatch sinyal baru), lengkap dengan tombol mute di header.
 
 9. **Portfolio dan trading Hyperliquid**:
-   - Login dengan wallet, pilih testnet atau mainnet, lihat equity, posisi, order, dan kalender PnL harian.
+   - Login dengan wallet (atau email, hanya untuk melihat), pilih testnet atau mainnet, lihat equity, posisi, order, dan kalender PnL harian.
    - Order manual (market/limit), TP/SL, dan tutup posisi.
    - Automation per algo dengan budget USDC tetap atau persentase dari equity yang tersedia, plus leverage.
 
@@ -427,6 +453,9 @@ backend/
 ├── executor.py              # Automation: sinyal menjadi order Hyperliquid
 ├── order_api.py, position_api.py   # Trading manual
 ├── export_snapshot.py       # Perbarui data bawaan repo dari server
+├── email_login.py           # Login dengan kode lewat email
+├── mailer.py                # Kirim email (SMTP)
+├── manage_email.py          # Atur mail server
 ├── manage_plans.py          # Atur paket Pro
 ├── altseason/               # Pipeline data Altseason
 ├── data/                    # Candle, katalog algo, dan snapshot bawaan
