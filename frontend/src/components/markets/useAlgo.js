@@ -1,8 +1,7 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 import { API_BASE } from '../../config';
-import { untilNextClose } from '../../utils/algoOverlay';
+import { marketPrefs } from './marketPrefsStore';
 
-const KEY = 'quentra_market_algo'; // which algo is on the chart; its results are never kept
 const RETRY_MS = 20_000;
 
 async function get(path, signal) {
@@ -14,9 +13,10 @@ async function get(path, signal) {
 
 export const fetchAlgos = (signal) => get('algos', signal).then((b) => b.algos);
 
-/** The algo laid over `symbol`: { id, choose, data, loading, error, retry }. Follows every candle the algo closes. */
+/** The algo laid over `symbol`: { id, choose, data, loading, error, retry }. Follows every candle the
+ * algo closes. The choice belongs to the account and holds for every coin; the results are never kept. */
 export function useAlgo(symbol) {
-  const [id, setId] = useState(() => { try { return localStorage.getItem(KEY) || null; } catch { return null; } });
+  const { algo: id } = useSyncExternalStore(marketPrefs.subscribe, marketPrefs.snapshot);
   const [state, setState] = useState({ key: null, data: null, error: null });
   const [attempt, setAttempt] = useState(0);
   const key = id ? `${symbol}|${id}` : null;
@@ -31,7 +31,7 @@ export function useAlgo(symbol) {
       try {
         const data = await get(`algo?symbol=${encodeURIComponent(symbol)}&algo=${encodeURIComponent(id)}`, ctrl.signal);
         setState({ key, data, error: null });
-        wait = untilNextClose(data.algo.step);
+        wait = data.refresh_in * 1000; // right after the next candle, by the server's clock
       } catch (e) {
         if (ctrl.signal.aborted) return;
         if (e.status === 404) wait = Infinity; // asking again cannot help
@@ -48,10 +48,7 @@ export function useAlgo(symbol) {
     return () => { ctrl.abort(); clearTimeout(timer); document.removeEventListener('visibilitychange', onVisible); };
   }, [key, symbol, id, attempt]);
 
-  const choose = useCallback((next) => {
-    setId(next);
-    try { if (next) localStorage.setItem(KEY, next); else localStorage.removeItem(KEY); } catch { /* storage blocked */ }
-  }, []);
+  const choose = useCallback((next) => marketPrefs.setAlgo(next), []);
   const mine = state.key === key && key !== null;
   return { id, choose, data: mine ? state.data : null, error: mine ? state.error : null, loading: Boolean(key) && !mine, retry: () => setAttempt((n) => n + 1) };
 }

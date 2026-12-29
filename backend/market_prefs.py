@@ -1,9 +1,9 @@
-"""Favorite coins and saved Screener filters, kept per account (wallet or email).
+"""Favorite coins, saved Screener filters and the algo on the Markets chart, kept per account (wallet or email).
 
-GET  /api/wallet/markets          {favorites, saved}
-POST /api/wallet/markets          {add, remove, save, unsave}: small changes, so that two devices
+GET  /api/wallet/markets          {favorites, saved, algo}
+POST /api/wallet/markets          {add, remove, save, unsave, algo}: small changes, so that two devices
                                   editing at the same time do not undo each other
-POST /api/wallet/markets/import   {favorites, saved}: what a browser had collected before its user
+POST /api/wallet/markets/import   {favorites, saved, algo}: what a browser had collected before its user
                                   signed in; merged, never replacing what the account has
 
 Every answer is the full state. View-only sessions (linked phone, email) may write here: it is
@@ -35,12 +35,14 @@ CREATE TABLE IF NOT EXISTS market_prefs (
     owner TEXT PRIMARY KEY,
     favorites TEXT,
     saved TEXT NOT NULL DEFAULT '[]',
-    updated_at REAL NOT NULL
+    updated_at REAL NOT NULL,
+    algo TEXT
 );
 """
 
 Coin = Annotated[str, StringConstraints(pattern=r"^[A-Z0-9]{1,30}$")]
 Name = Annotated[str, StringConstraints(min_length=1, max_length=40)]
+Algo = Annotated[str, StringConstraints(pattern=r"^[a-z0-9-]{0,40}$")]  # id of the algo; "" = none
 Timeframe = Literal["30m", "1h", "4h", "1d", "1w"]
 
 
@@ -83,12 +85,14 @@ class ChangeIn(BaseModel):
     remove: list[Coin] = Field(default=[], max_length=MAX_FAVORITES)
     save: list[SavedFilter] = Field(default=[], max_length=MAX_SAVED)
     unsave: list[Name] = Field(default=[], max_length=MAX_SAVED)
+    algo: Optional[Algo] = None  # None: leave as it is
 
 
 class ImportIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     favorites: Optional[list[Coin]] = Field(default=None, max_length=MAX_FAVORITES)
     saved: list[SavedFilter] = Field(default=[], max_length=MAX_SAVED)
+    algo: Optional[Algo] = None
 
 
 def _plain(f: SavedFilter) -> dict:
@@ -118,6 +122,8 @@ class MarketPrefs:
         self._lock = threading.Lock()
         with self._conn() as c:
             c.executescript(SCHEMA)
+            if "algo" not in [row["name"] for row in c.execute("PRAGMA table_info(market_prefs)")]:
+                c.execute("ALTER TABLE market_prefs ADD COLUMN algo TEXT")  # database from before this column
 
     def _conn(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=10)
@@ -125,20 +131,20 @@ class MarketPrefs:
         return conn
 
     @staticmethod
-    def _read(c: sqlite3.Connection, owner: str) -> tuple[Optional[list], list]:
-        """(favorites or None when never chosen, saved filters)"""
-        row = c.execute("SELECT favorites, saved FROM market_prefs WHERE owner = ?", (owner,)).fetchone()
-        return (json.loads(row["favorites"]) if row["favorites"] else None, json.loads(row["saved"])) if row else (None, [])
+    def _read(c: sqlite3.Connection, owner: str) -> tuple[Optional[list], list, Optional[str]]:
+        """(favorites, saved filters, algo); favorites and algo are None when never chosen"""
+        row = c.execute("SELECT favorites, saved, algo FROM market_prefs WHERE owner = ?", (owner,)).fetchone()
+        return (json.loads(row["favorites"]) if row["favorites"] else None, json.loads(row["saved"]), row["algo"]) if row else (None, [], None)
 
     @staticmethod
-    def _write(c: sqlite3.Connection, owner: str, favorites: Optional[list], saved: list) -> None:
-        c.execute("INSERT INTO market_prefs VALUES (?, ?, ?, ?) ON CONFLICT(owner) DO UPDATE SET favorites = excluded.favorites, "
-                  "saved = excluded.saved, updated_at = excluded.updated_at",
-                  (owner, None if favorites is None else json.dumps(favorites), json.dumps(saved), time.time()))
+    def _write(c: sqlite3.Connection, owner: str, favorites: Optional[list], saved: list, algo: Optional[str]) -> None:
+        c.execute("INSERT INTO market_prefs (owner, favorites, saved, algo, updated_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT(owner) DO UPDATE SET favorites = excluded.favorites, "
+                  "saved = excluded.saved, algo = excluded.algo, updated_at = excluded.updated_at",
+                  (owner, None if favorites is None else json.dumps(favorites), json.dumps(saved), algo, time.time()))
 
     @staticmethod
-    def _view(favorites: Optional[list], saved: list) -> dict:
-        return {"favorites": DEFAULT_FAVORITES if favorites is None else favorites, "saved": saved}
+    def _view(favorites: Optional[list], saved: list, algo: Optional[str]) -> dict:
+        return {"favorites": DEFAULT_FAVORITES if favorites is None else favorites, "saved": saved, "algo": algo or None}
 
     def get(self, owner: str) -> dict:
         with self._conn() as c:
@@ -146,34 +152,35 @@ class MarketPrefs:
 
     def change(self, owner: str, body: ChangeIn) -> dict:
         with self._lock, self._conn() as c:
-            favorites, saved = self._read(c, owner)
+            favorites, saved, algo = self._read(c, owner)
+            algo = algo if body.algo is None else body.algo
             if body.add or body.remove:
                 now = DEFAULT_FAVORITES if favorites is None else favorites
                 favorites = [s for s in dict.fromkeys(now + body.add) if s not in body.remove][-MAX_FAVORITES:]
             gone = {n.lower() for n in body.unsave} | {f.name.lower() for f in body.save}
             saved = ([f for f in saved if f["name"].lower() not in gone] + [_plain(f) for f in body.save])[-MAX_SAVED:]
-            self._write(c, owner, favorites, saved)
-        return self._view(favorites, saved)
+            self._write(c, owner, favorites, saved, algo)
+        return self._view(favorites, saved, algo)
 
     @staticmethod
-    def _merged(own: tuple, favorites: Optional[list], saved: list) -> tuple[Optional[list], list]:
-        mine, filters = own
+    def _merged(own: tuple, favorites: Optional[list], saved: list, algo: Optional[str]) -> tuple[Optional[list], list, Optional[str]]:
+        mine, filters, chosen = own
         if favorites is not None:
             mine = list(dict.fromkeys((mine or []) + favorites))[:MAX_FAVORITES]
-        return mine, _merge_saved(filters, saved)
+        return mine, _merge_saved(filters, saved), algo if chosen is None else chosen
 
-    def merge(self, owner: str, favorites: Optional[list], saved: list) -> dict:
+    def merge(self, owner: str, favorites: Optional[list], saved: list, algo: Optional[str] = None) -> dict:
         with self._lock, self._conn() as c:
-            result = self._merged(self._read(c, owner), favorites, saved)
+            result = self._merged(self._read(c, owner), favorites, saved, algo)
             self._write(c, owner, *result)
         return self._view(*result)
 
     def move(self, old: str, new: str) -> None:
         """An email account got a wallet: its lists join the wallet's."""
         with self._lock, self._conn() as c:
-            favorites, saved = self._read(c, old)
-            if favorites is not None or saved:
-                self._write(c, new, *self._merged(self._read(c, new), favorites, saved))
+            favorites, saved, algo = self._read(c, old)
+            if favorites is not None or saved or algo is not None:
+                self._write(c, new, *self._merged(self._read(c, new), favorites, saved, algo))
             c.execute("DELETE FROM market_prefs WHERE owner = ?", (old,))
 
 
@@ -211,4 +218,4 @@ async def change_prefs(body: ChangeIn, request: Request):
 
 @router.post("/import")
 async def import_prefs(body: ImportIn, request: Request):
-    return prefs().merge(_owner(request), body.favorites, [_plain(f) for f in body.saved])
+    return prefs().merge(_owner(request), body.favorites, [_plain(f) for f in body.saved], body.algo)

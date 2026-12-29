@@ -32,6 +32,7 @@ FEE = 0.0018                 # round trip, as in the engine
 PAGES = {"30m": 5, "1h": 5, "4h": 4, "1d": 2, "1w": 1}  # of 1000 candles, for the algo's own timeframe
 WARMUP = {"1d": 215, "4h": 120, "1h": 400, "1w": 56}    # bars a filter needs before the first signal
 SETTLE = 6                   # seconds after a close before Binance is expected to have the candle
+PUBLISHED_SETTLE = 10        # the live engine gets the candle by WebSocket and then writes its trade
 RETRY_TTL = 15               # a result that misses the newest candle is kept this long
 MAX_RESULTS = 60
 
@@ -357,6 +358,11 @@ async def list_algos(request: Request):
     return {"algos": [_describe(m) for m in catalog().values()]}
 
 
+def _next_close(tf: str) -> float:
+    offset, step = market_data.WEEK_OFFSET if tf == "1w" else 0, STEP[tf]
+    return (time.time() - offset) // step * step + offset + step
+
+
 async def _preview(symbol: str, model: StrategyModel) -> dict:
     """One calculation per coin, algo and candle, shared by everyone looking at it."""
     key = (symbol, model.strat_id)
@@ -367,10 +373,7 @@ async def _preview(symbol: str, model: StrategyModel) -> dict:
     if key not in _running:
         async def work() -> dict:
             body, fresh = await preview(symbol, model)
-            now, step = time.time(), STEP[model.timeframe]
-            offset = market_data.WEEK_OFFSET if model.timeframe == "1w" else 0
-            close = (now - offset) // step * step + offset + step
-            _results[key] = (close + SETTLE if fresh else now + RETRY_TTL, body)
+            _results[key] = (_next_close(model.timeframe) + SETTLE if fresh else time.time() + RETRY_TTL, body)
             _results.move_to_end(key)
             while len(_results) > MAX_RESULTS:
                 _results.popitem(last=False)
@@ -393,12 +396,17 @@ async def get_algo(request: Request, symbol: str = "", algo: str = ""):
         body = {**published(strategy), "missing": None}
         entries = [x["entry_t"] for x in body["trades"]] + ([body["open"]["entry_t"]] if body["open"] else [])
         body["since"] = min(entries) if entries else None
+        due = _next_close(model.timeframe) + PUBLISHED_SETTLE
     else:
         try:
             body = await _preview(symbol, model)
+            held = _results.get((symbol, algo))
+            due = held[0] if held else time.time() + RETRY_TTL
         except market_data.UnknownSymbol:
             raise HTTPException(404, "Unknown symbol. Only active Binance spot USDT pairs are available.")
         except market_data.UpstreamError:
             raise HTTPException(503, market_data.UNAVAILABLE, headers={"Retry-After": "10"})
     return {"symbol": symbol, "algo": _describe(model), "source": "preview" if strategy is None else "published", **body,
-            "trades": [{**x, "reason": reason_text(x["reason"])} for x in body["trades"]], "summary": summary(body["trades"])}
+            "trades": [{**x, "reason": reason_text(x["reason"])} for x in body["trades"]], "summary": summary(body["trades"]),
+            # When to ask again, as a wait: the browser's own clock may be wrong.
+            "refresh_in": round(max(1.0, due - time.time()) + 1, 1)}

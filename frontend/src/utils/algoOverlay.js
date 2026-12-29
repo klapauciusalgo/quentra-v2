@@ -30,11 +30,5 @@ export function eventsAt(placed, bar) {
   return exit || entry ? { exit, entry } : null;
 }
 
-/** Milliseconds until the algo's next candle has closed and can be read. Weekly candles open on Monday. */
-export function untilNextClose(step, now = Date.now(), settle = 8000) {
-  const offset = step === 604_800 ? 4 * 86_400_000 : 0, ms = step * 1000;
-  return ms - ((now - offset) % ms) + settle;
-}
-
 export const sideText = (direction) => ({ LONG: 'Long', SHORT: 'Short' }[direction] || 'Long / short');
 export const tfText = (tf) => tf.toUpperCase();

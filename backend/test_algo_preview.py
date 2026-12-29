@@ -151,7 +151,9 @@ def test_one_calculation_until_the_next_candle(site):
     q = {"symbol": "SOLUSDT", "algo": "pippo-30m-alpha"}
     first = c.get("/api/markets/algo", params=q).json()
     asked = len(market.calls)
-    assert asked <= 14 and c.get("/api/markets/algo", params=q).json() == first and len(market.calls) == asked
+    again = c.get("/api/markets/algo", params=q).json()
+    assert 1 < again.pop("refresh_in") <= first.pop("refresh_in") <= 1800 + ap.SETTLE + 1
+    assert asked <= 14 and again == first and len(market.calls) == asked
 
 
 def test_signed_in_only_and_clear_errors(site):

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { CACHE_KEY, applyChange, createMarketPrefs, savedChange } from './marketPrefs.js';
+import { ALGO_KEY, CACHE_KEY, applyChange, createMarketPrefs, savedChange } from './marketPrefs.js';
 import { FAVORITES_KEY, DEFAULT_FAVORITES } from './markets.js';
 import { KINDS, STORAGE_KEY } from '../components/markets/ScreenerConditions.js';
 
@@ -23,7 +23,7 @@ function setup(disk = {}, account = { favorites: [...DEFAULT_FAVORITES], saved: 
     api: {
       load: answer('load'),
       change: answer('change', (b) => { t.account = applyChange(t.account, b); }),
-      merge: answer('merge', (b) => { t.account = applyChange(t.account, { add: b.favorites || [], save: b.saved }); }),
+      merge: answer('merge', (b) => { t.account = applyChange(t.account, { add: b.favorites || [], save: b.saved, algo: b.algo }); }),
     },
   });
   t.idle = async () => { for (let i = 0; i < 12; i += 1) await settle(); };
@@ -150,4 +150,35 @@ test('saved filter differences', () => {
   assert.equal(savedChange([filter('A')], [filter('A')]), null);
   assert.deepEqual(savedChange([filter('A'), filter('B')], [filter('B'), filter('C')]), { save: [filter('C')], unsave: ['A'] });
   assert.deepEqual(savedChange([filter('A')], [filter('a', 5)]), { save: [filter('a', 5)], unsave: [] });
+});
+
+test('the chart algo belongs to the account; one chosen before signing in moves there', async () => {
+  const t = setup({ [ALGO_KEY]: 'pippo-4h-original' }); // as the first version stored it
+  t.prefs.setOwner(null);
+  assert.equal(t.prefs.snapshot().algo, 'pippo-4h-original');
+  t.prefs.setAlgo('pippo-30m-alpha');
+  assert.equal(t.disk[ALGO_KEY], '"pippo-30m-alpha"');
+  t.prefs.setOwner('0xa');
+  await t.idle();
+  assert.equal(t.calls[0][1].algo, 'pippo-30m-alpha');
+  assert.equal(t.disk[ALGO_KEY], undefined);
+  assert.equal(t.account.algo, 'pippo-30m-alpha');
+  t.prefs.setAlgo(null);
+  assert.equal(t.prefs.snapshot().algo, null);
+  await t.idle();
+  assert.equal(t.account.algo, null);
+  const sent = t.calls.length;
+  t.prefs.setAlgo(null); // nothing new to send
+  assert.equal(t.calls.length, sent);
+  t.prefs.toggleFavorite('XRPUSDT');
+  await t.idle();
+  t.prefs.setOwner(null);
+  assert.equal(t.prefs.snapshot().algo, null);
+});
+
+test('a broken stored algo counts as none', () => {
+  for (const raw of ['"', '{}', '<b>', '""', 'x'.repeat(50)]) {
+    const t = setup({ [ALGO_KEY]: raw });
+    assert.equal(t.prefs.snapshot().algo, null);
+  }
 });
