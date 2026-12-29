@@ -55,10 +55,11 @@ LEGACY_COOKIE_PATH = "/api/wallet"  # sessions issued before the terminal-wide l
 # (requests, seconds) per client IP
 RATE_LIMITS = {"challenge": (20, 60), "verify": (10, 60), "agent": (10, 60), "portfolio": (60, 60),
                "trade": (60, 60), "link": (10, 60), "push": (30, 60), "widget": (60, 60),
-               "email": (5, 60), "email_verify": (10, 60), "markets": (120, 60)}
+               "email": (5, 60), "email_verify": (10, 60), "markets": (120, 60),
+               "drawings": (120, 60), "algo": (60, 60)}
 PENDING_TTL_S = 15 * 60
-# What a linked phone or an email session may change: its own notifications, favorite coins
-# and Screener filters, and signing out.
+# What a linked phone or an email session may change: its own notifications, favorite coins,
+# Screener filters and chart drawings, and signing out.
 _LINKED_WRITES = ("/api/wallet/push", "/api/wallet/markets", "/api/wallet/logout-all")
 _HEX_SIG = re.compile(r"^0x[0-9a-fA-F]{130}$")
 

@@ -557,6 +557,20 @@ app.include_router(email_login.router)
 # Favorite coins and saved Screener filters of the signed-in account.
 import market_prefs
 app.include_router(market_prefs.router)
+# Chart drawings of the signed-in account.
+import market_drawings
+app.include_router(market_drawings.router)
+# An algo laid over the chart of any coin (calculated on request, nothing stored).
+import algo_preview
+
+
+def _published_strategy(symbol: str, strategy_id: str) -> dict | None:
+    strategy = (STRATEGIES_MAP_ETH if symbol == "ETHUSDT" else STRATEGIES_MAP).get(strategy_id)
+    return enrich_strategy_with_live(strategy, symbol=symbol) if strategy else None
+
+
+algo_preview.configure(official=_published_strategy, allowed=lambda request: request_has_pro_access(request))
+app.include_router(algo_preview.router)
 from execution_api import router as execution_router
 app.include_router(execution_router)
 from position_api import router as position_router

@@ -4,6 +4,11 @@ import {
 } from 'lightweight-charts';
 import { CANDLE_COLORS, PRICE_LINE_COLOR, calculateRsiData, volumeColor } from '../TradingChart';
 import { formatUtcPlus7Time, formatUtcPlus7Tick } from '../../utils/chartTime';
+import { AlgoLayer, ALGO_COLORS } from './algoLayer';
+import { AlgoEvent } from './AlgoTools';
+import { DrawingLayer } from './drawingLayer';
+import { eventsAt, placeTrades } from '../../utils/algoOverlay';
+import { DrawingNotice, DrawingStyleBar, DrawingToolbar } from './DrawingTools';
 import { candleChange, changeClass, fmtChange, fmtMarketPrice, fmtPriceDiff, movingAverage } from '../../utils/markets';
 
 export const MOVING_AVERAGES = [25, 50, 55, 111];
@@ -59,8 +64,8 @@ function Legend({ bar, decimals, base }) {
   );
 }
 
-/** Label at the hovered candle: its close against the close before. Above the candle, or below when there is no room. */
-function ChangeTip({ api, bar, decimals }) {
+/** Label at the hovered candle: what the algo did there, and its close against the close before. Above the candle, or below when there is no room. */
+function ChangeTip({ api, bar, decimals, event }) {
   const el = useRef(null);
   useLayoutEffect(() => {
     const { chart, candle } = api.current;
@@ -78,6 +83,7 @@ function ChangeTip({ api, bar, decimals }) {
   return (
     <div ref={el} aria-hidden="true" style={{ visibility: 'hidden' }}
       className="absolute left-0 top-0 z-[3] pointer-events-none whitespace-nowrap rounded-[10px] px-2.5 py-1.5 text-center bg-apple-surface border border-black/[0.1] dark:border-white/[0.14] shadow-[0_4px_16px_rgba(0,0,0,0.14)] dark:shadow-[0_4px_16px_rgba(0,0,0,0.5)]">
+      {event && <span className="block pb-1 mb-1 border-b border-black/[0.08] dark:border-white/[0.12]"><AlgoEvent event={event} decimals={decimals} /></span>}
       <span className="block font-mono text-[13px] leading-[17px] tabular-nums">
         <span className={`font-semibold ${changeClass(bar.change.pct)}`}>{fmtChange(bar.change.pct)}</span>
         <span className="ml-2 text-[12px] text-apple-text">{fmtPriceDiff(bar.change.diff, decimals)}</span>
@@ -90,14 +96,20 @@ function ChangeTip({ api, bar, decimals }) {
 /**
  * Candles, volume and RSI in the style of the Execution Chart, for any coin.
  * `viewKey` identifies coin + timeframe: a new one resets the zoom, live updates keep it.
+ * `step`: seconds per candle. `drawing`: the user's drawings and tools (useDrawings).
+ * `algo`: answer of GET /api/markets/algo, or null.
  */
-export default function MarketChart({ viewKey, candles, base, decimals, isDark, averages, fitSignal, onNeedOlder, label }) {
+export default function MarketChart({ viewKey, candles, base, decimals, isDark, averages, fitSignal, onNeedOlder, label, step, drawing, algo, shownTrade, onTradeShown }) {
   const box = useRef(null);
   const api = useRef(null);
   const [hoverTime, setHoverTime] = useState(null);
   const [onPrice, setOnPrice] = useState(false); // the pointer is on the candles, not on the RSI
   const needOlder = useRef(onNeedOlder);
   needOlder.current = onNeedOlder;
+  const layer = useRef(null);
+  const trades = useRef(null);
+  const draw = useRef(drawing);
+  draw.current = drawing;
   const rsi = useMemo(() => calculateRsiData(candles), [candles]);
 
   useEffect(() => {
@@ -131,7 +143,17 @@ export default function MarketChart({ viewKey, candles, base, decimals, isDark, 
       if (r && r.from < 60 && Date.now() > api.current.quietUntil) needOlder.current?.();
     });
     api.current = { chart, candle, volume, ma, rsiBg, levels, rsiMa, rsiLine, drawn: null, quietUntil: 0 };
-    return () => { chart.remove(); api.current = null; };
+    trades.current = new AlgoLayer({ chart, series: candle }); // below the user's own drawings
+    layer.current = new DrawingLayer({
+      chart, series: candle, element: box.current,
+      on: {
+        select: (id) => draw.current.select(id), commit: (op) => draw.current.commit(op),
+        finish: (id) => draw.current.finish(id), phase: (n) => draw.current.setPhase(n),
+        measured: (shown) => draw.current.setMeasured(shown),
+      },
+    });
+    draw.current.layer.current = layer.current;
+    return () => { layer.current.destroy(); layer.current = null; draw.current.layer.current = null; chart.remove(); api.current = null; };
   }, []);
 
   useEffect(() => {
@@ -181,6 +203,37 @@ export default function MarketChart({ viewKey, candles, base, decimals, isDark, 
     a.drawn = last ? { viewKey, averages, first: candles[0].time, last: last.time, beforeLast: candles.at(-2), length: candles.length } : null;
   }, [candles, rsi, viewKey, averages, isDark]);
 
+  const placed = useMemo(() => placeTrades(algo, candles, step), [algo, candles, step]);
+  useEffect(() => { trades.current.set({ trades: placed, candles, price: candles.at(-1)?.close ?? null, isDark }); }, [placed, candles, isDark]);
+  // Levels of the open position.
+  const open = algo?.open;
+  useEffect(() => {
+    if (!open) return undefined;
+    const series = api.current.candle, color = (k) => ALGO_COLORS[k][isDark ? 'dark' : 'light'];
+    const lines = [[open.entry, 'Entry', color(open.side === 'SHORT' ? 'short' : 'long')], [open.stop, open.breakeven ? 'Breakeven stop' : 'Stop', color('loss')], [open.target, 'Target', color('win')]]
+      .filter(([price]) => price > 0)
+      .map(([price, title, c]) => series.createPriceLine({ price, title, color: c, lineWidth: 1, lineStyle: 2, axisLabelVisible: true }));
+    return () => { if (api.current) lines.forEach((line) => series.removePriceLine(line)); };
+  }, [open, isDark]);
+
+  // Go to a trade picked from the list. Older candles are loaded until it is reached.
+  const firstTime = candles[0]?.time;
+  useEffect(() => {
+    if (!shownTrade || firstTime == null) return;
+    const trade = placeTrades(algo, candles, step).find((t) => t.entry_t === shownTrade.entry_t && !t.open);
+    const reached = trade && trade.from >= 0, bars = trade ? Math.max(40, (trade.to - trade.from) * 0.6) : 0;
+    api.current.chart.priceScale('right').applyOptions({ autoScale: true });
+    if (reached) api.current.chart.timeScale().setVisibleLogicalRange({ from: trade.from - bars, to: trade.to + bars });
+    if (reached || !algo) onTradeShown(); else needOlder.current?.();
+  }, [shownTrade, firstTime]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // After the candles, because the drawings are placed on them.
+  const { drawings, tool, selectedId, hidden, interactive, magnet, style } = drawing;
+  useEffect(() => {
+    layer.current.set({ drawings, tool, selectedId, hidden, enabled: interactive, magnet, style, candles, step, decimals, isDark });
+  }, [drawings, tool, selectedId, hidden, interactive, magnet, style, candles, step, decimals, isDark]);
+  useEffect(() => { layer.current.reset(); }, [viewKey]);
+
   useEffect(() => {
     if (!fitSignal) return;
     api.current.quietUntil = Date.now() + 400;
@@ -194,18 +247,23 @@ export default function MarketChart({ viewKey, candles, base, decimals, isDark, 
     if (!c) return null;
     const index = candles.indexOf(c);
     const i = rsi.rsi.length - (candles.length - index);
-    return { ...c, hovered: Boolean(hovered), change: candleChange(candles, index), rsi: rsi.rsi[i]?.value ?? null };
+    return { ...c, index, hovered: Boolean(hovered), change: candleChange(candles, index), rsi: rsi.rsi[i]?.value ?? null };
   }, [hoverTime, candles, rsi]);
 
   return (
     <div className="flex flex-col flex-1 min-h-0 gap-2">
       <Legend bar={bar} decimals={decimals} base={base} />
-      <div className="relative flex-1 min-h-0">
+      <div className="flex flex-col sm:flex-row flex-1 min-h-0 gap-2">
+      <DrawingToolbar drawing={drawing} />
+      <div className="relative flex-1 min-h-0 min-w-0">
         <div ref={box} role="img" aria-label={label} className="absolute inset-0" />
-        {bar?.hovered && onPrice && bar.change && <ChangeTip api={api} bar={bar} decimals={decimals} />}
+        {bar?.hovered && onPrice && bar.change && !tool && !selectedId && !drawing.measured && <ChangeTip api={api} bar={bar} decimals={decimals} event={eventsAt(placed, bar.index)} />}
         <div aria-hidden="true" className={`absolute left-2 z-[3] pointer-events-none text-[11px] font-semibold text-apple-text ${candles.length > 14 ? '' : 'hidden'}`} style={{ top: 'calc((100% - 28px) * 0.76 + 6px)' }}>
           RSI 14 <span className="ml-1.5" style={{ color: isDark ? '#F2C94C' : '#8A6A00' }}>MA 9</span>
         </div>
+        <DrawingStyleBar drawing={drawing} isDark={isDark} />
+        <DrawingNotice drawing={drawing} />
+      </div>
       </div>
     </div>
   );

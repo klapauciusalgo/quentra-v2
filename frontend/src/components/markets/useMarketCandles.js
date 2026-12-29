@@ -4,7 +4,7 @@ import { mergeCandles, parseKlineMessage } from '../../utils/markets';
 
 const STREAM = 'wss://stream.binance.com:9443/ws';
 const PAGE = 1000;
-const MAX_BARS = 10_000;
+export const MAX_BARS = 10_000;
 const RESYNC_LIVE_MS = 60_000; // fills anything the stream missed
 const POLL_MS = 10_000; // when the stream is blocked or down
 const EMPTY = { candles: [], loading: true, error: null, live: false, hasMore: false, loadingOlder: false };

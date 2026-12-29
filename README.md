@@ -402,6 +402,8 @@ Hapus juga baris Altseason lewat `crontab -e` dan folder `~/quentra`.
 
 12. **Markets dan Screener**:
     - Markets: chart semua pair crypto USDT spot Binance, tanpa stablecoin dan saham ter-tokenisasi (candle, volume, RSI, MA; 30M sampai 1W) dengan pencarian, favorit, dan harga live.
+    - Alat gambar di chart Markets: trend line, ray, garis horizontal/vertikal, kotak, Fibonacci retracement, dan ukur; dengan magnet ke OHLC, undo/redo, kunci, sembunyikan, serta pilihan warna dan jenis garis. Di HP, buka lewat tombol **Draw**. Gambar tersimpan per akun dan per coin (maksimal 100 per coin, 2.000 per akun) di `wallet.db`, jadi sama di semua perangkat.
+    - Algo di chart Markets: tombol **Algo** menempelkan satu algo ke chart coin apa pun (entry, exit, alasan exit, hasil per trade, dan level posisi yang terbuka). BTC dan ETH menampilkan trade resmi algo live; coin lain dihitung saat diminta dari candle Binance dengan aturan yang sama, diberi label "Preview, not tested", dan tidak disimpan. Hanya tampilan: tidak memicu notifikasi, Automation, atau order.
     - Arahkan kursor ke candle (di HP: tekan dan tahan) untuk melihat perubahannya dalam persen dibanding penutupan candle sebelumnya.
     - Screener: tabel coin yang sama dengan perubahan hari ini (sejak 07.00 WIB / 00.00 UTC, sama dengan candle harian), volume, return 7 hari dibanding BTC, posisi harga terhadap EMA di lima timeframe (kolom Trend), dan RSI 14, plus filter gainers, losers, oversold, dan overbought. Klik coin untuk membuka chart-nya.
     - Filter Screener bisa disusun sendiri dan digabung dengan All (semua cocok) atau Any (salah satu cocok): harga di atas, di bawah, atau baru menembus EMA 25/50/111, RSI 14 di atas atau di bawah angka yang diketik, urutan EMA, dan return dibanding BTC. EMA dan RSI tersedia di 30M, 1H, 4H, 1D, dan 1W. Kombinasi filter bisa disimpan.
@@ -459,6 +461,8 @@ backend/
 ├── email_login.py           # Login dengan kode lewat email
 ├── mailer.py                # Kirim email (SMTP)
 ├── market_prefs.py          # Favorit dan filter Screener per akun
+├── market_drawings.py       # Gambar di chart Markets per akun dan coin
+├── algo_preview.py          # Algo di chart coin apa pun (dihitung saat diminta, tidak disimpan)
 ├── manage_email.py          # Atur mail server
 ├── manage_plans.py          # Atur paket Pro
 ├── altseason/               # Pipeline data Altseason

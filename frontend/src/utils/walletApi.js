@@ -96,6 +96,10 @@ export const fetchMarketPrefs = () => call('/markets');
 export const changeMarketPrefs = (body) => call('/markets', { method: 'POST', body, keepalive: true });
 export const importMarketPrefs = (body) => call('/markets/import', { method: 'POST', body });
 
+// Chart drawings of the account, one coin at a time.
+export const fetchDrawings = (symbol) => call(`/markets/drawings?symbol=${encodeURIComponent(symbol)}`);
+export const changeDrawings = (body) => call('/markets/drawings', { method: 'POST', body, keepalive: JSON.stringify(body).length < 30_000 });
+
 // Phone linking: a signed-in browser shows a single-use code, the phone redeems it (view-only).
 export const startLink = () => call('/link/start', { method: 'POST' });
 export const linkStatus = () => call('/link/status');

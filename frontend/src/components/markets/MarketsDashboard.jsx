@@ -1,14 +1,18 @@
 import React, { memo, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from 'react';
-import { AlertTriangle, ChevronDown, RefreshCw, X } from 'lucide-react';
+import { AlertTriangle, ChevronDown, RefreshCw } from 'lucide-react';
 import { tint } from '../portfolio/ui';
 import {
   MARKET_TIMEFRAMES, changeClass, filterCoins, fmtChange, fmtMarketPrice, fmtVolume, guessDecimals, searchCoins, withLivePrice,
 } from '../../utils/markets';
 import { TODAY_HINT } from '../../utils/dayChange';
-import { CoinLogo, FilterTabs, LiveBadge, SearchBox, StarButton } from './parts';
+import { CoinLogo, FilterTabs, LiveBadge, SearchBox, Sheet, StarButton } from './parts';
 import { MARKET_TOKENS } from './ScreenerTokens';
 import { useFavorites, useMarketCoins } from './useMarkets';
-import { useMarketCandles } from './useMarketCandles';
+import { MAX_BARS, useMarketCandles } from './useMarketCandles';
+import { STEP } from '../../utils/drawings';
+import { useDrawings } from './useDrawings';
+import { useAlgo } from './useAlgo';
+import { AlgoButton, AlgoPicker, AlgoStrip } from './AlgoTools';
 import MarketChart, { MOVING_AVERAGES } from './MarketChart';
 
 const ring = 'focus:outline-none focus-visible:ring-2 focus-visible:ring-apple-blue';
@@ -103,31 +107,6 @@ function CoinList({ coins, count, delayed, error, onRetry, favorites, selected, 
   );
 }
 
-/** Coin picker for phones and tablets. A native dialog: focus stays inside and Esc closes it. */
-function CoinSheet({ onClose, children }) {
-  const ref = useRef(null);
-  useEffect(() => {
-    const el = ref.current, root = document.documentElement, before = root.style.overflow;
-    el.showModal();
-    root.style.overflow = 'hidden';
-    return () => { root.style.overflow = before; if (el.open) el.close(); };
-  }, []);
-  return (
-    <dialog ref={ref} aria-label="Choose a coin" onClose={onClose} onClick={(e) => { if (e.target === ref.current) onClose(); }}
-      className="fixed inset-x-0 bottom-0 top-auto m-0 mx-auto w-full max-w-[520px] h-[82dvh] max-h-none p-0 rounded-t-3xl sm:inset-0 sm:m-auto sm:h-[620px] sm:max-h-[90dvh] sm:rounded-3xl border-0 bg-apple-surface text-apple-text overflow-hidden backdrop:bg-black/40">
-      <div className="flex flex-col h-full">
-        <div className="flex items-center justify-between pl-4 pr-2 pt-2">
-          <h2 className="text-[15px] font-semibold" tabIndex={-1} autoFocus style={{ outline: 'none' }}>Choose a coin</h2>
-          <button type="button" onClick={onClose} aria-label="Close" className={`grid place-items-center w-11 h-11 rounded-xl text-apple-muted hover:text-apple-text cursor-pointer ${ring}`}>
-            <X className="w-4 h-4" aria-hidden="true" />
-          </button>
-        </div>
-        {children}
-      </div>
-    </dialog>
-  );
-}
-
 const Stat = ({ label, value }) => (
   <div>
     <dt className="text-[11px] text-apple-muted">{label}</dt>
@@ -144,6 +123,10 @@ export default function MarketsDashboard({ symbol, onSelectSymbol, isDark }) {
   const [fitSignal, setFitSignal] = useState(0);
   const [picking, setPicking] = useState(false);
   const { candles, loading, error, live, loadingOlder, loadOlder, retry } = useMarketCandles(symbol, interval);
+  const drawing = useDrawings(symbol);
+  const algo = useAlgo(symbol);
+  const [choosingAlgo, setChoosingAlgo] = useState(false);
+  const [shownTrade, setShownTrade] = useState(null);
 
   const listed = data?.coins.find((c) => c.symbol === symbol);
   const base = listed?.base || symbol.replace(/USDT$/, '');
@@ -201,21 +184,27 @@ export default function MarketsDashboard({ symbol, onSelectSymbol, isDark }) {
                 className={`apple-segmented-item flex-1 sm:flex-none min-h-[36px] sm:min-h-0 sm:!px-3 sm:!py-[5px] cursor-pointer ${ring} ${interval === t.id ? 'active' : ''}`}>{t.label}</button>
             ))}
           </div>
-          <div className="flex items-center gap-1.5 flex-wrap">
+          <div className="grid grid-cols-7 w-full gap-1 sm:w-auto sm:flex sm:items-center sm:gap-1.5 sm:flex-wrap">
+            <button type="button" aria-expanded={drawing.open} aria-controls="drawing-tools" onClick={drawing.toggleOpen}
+              className={`sm:hidden rounded-lg min-h-[36px] text-[12px] font-semibold cursor-pointer border ${ring} ${drawing.open ? 'text-white bg-apple-blue border-transparent' : 'text-apple-text border-black/[0.08] dark:border-white/[0.1]'}`}>Draw</button>
+            <AlgoButton algo={algo} onOpen={() => setChoosingAlgo(true)} />
             {MOVING_AVERAGES.map((n) => (
               <button key={n} type="button" aria-pressed={averages.has(n)} aria-label={`Moving average ${n}`} onClick={() => toggleAverage(n)}
-                className={`rounded-lg px-2.5 min-h-[36px] sm:min-h-[30px] text-[12px] font-medium cursor-pointer border ${ring} ${averages.has(n) ? 'text-apple-blue border-transparent' : 'text-apple-muted hover:text-apple-text border-black/[0.08] dark:border-white/[0.1]'}`}
+                className={`rounded-lg sm:px-2.5 min-h-[36px] sm:min-h-[30px] text-[12px] font-medium cursor-pointer border ${ring} ${averages.has(n) ? 'text-apple-blue border-transparent' : 'text-apple-muted hover:text-apple-text border-black/[0.08] dark:border-white/[0.1]'}`}
                 style={averages.has(n) ? { background: tint('--apple-blue', 12) } : undefined}>MA{n}</button>
             ))}
-            <button type="button" onClick={() => setFitSignal((n) => n + 1)}
-              className={`rounded-lg px-2.5 min-h-[36px] sm:min-h-[30px] text-[12px] font-medium text-apple-muted hover:text-apple-text cursor-pointer border border-black/[0.08] dark:border-white/[0.1] ${ring}`}>Fit view</button>
+            <button type="button" aria-label="Fit view" onClick={() => setFitSignal((n) => n + 1)}
+              className={`rounded-lg sm:px-2.5 min-h-[36px] sm:min-h-[30px] text-[12px] font-medium text-apple-muted hover:text-apple-text cursor-pointer border border-black/[0.08] dark:border-white/[0.1] ${ring}`}><span className="sm:hidden">Fit</span><span className="hidden sm:inline">Fit view</span></button>
             {status && <span className="hidden sm:inline-flex ml-1"><LiveBadge ok={status[0]} text={status[1]} /></span>}
           </div>
         </div>
 
-        <div className="relative flex flex-col min-h-0 h-[max(420px,calc(100dvh-400px))] lg:h-auto lg:flex-1">
+        <AlgoStrip algo={algo} base={base} price={candles.at(-1)?.close} decimals={decimals} onShow={setShownTrade}
+          oldest={candles.length ? candles.at(-1).time - MAX_BARS * STEP[interval] : 0} />
+
+        <div className={`relative flex flex-col min-h-0 ${drawing.open ? 'h-[max(520px,calc(100dvh-300px))]' : 'h-[max(420px,calc(100dvh-400px))]'} sm:h-[max(420px,calc(100dvh-400px))] lg:h-auto lg:flex-1`}>
           <MarketChart viewKey={`${symbol}|${interval}`} candles={candles} base={base} decimals={decimals} isDark={isDark} averages={averages}
-            fitSignal={fitSignal} onNeedOlder={loadOlder} label={`${base}/USDT ${label} candles with volume and RSI`} />
+            fitSignal={fitSignal} onNeedOlder={loadOlder} label={`${base}/USDT ${label} candles with volume and RSI`} step={STEP[interval]} drawing={drawing} algo={algo.data} shownTrade={shownTrade} onTradeShown={() => setShownTrade(null)} />
           {loadingOlder && (
             <span role="status" className="absolute left-2 top-8 z-[4] rounded-full px-2.5 py-1 text-[11px] font-medium text-apple-muted bg-apple-surface border border-black/[0.08] dark:border-white/[0.1]">Loading older candles…</span>
           )}
@@ -237,7 +226,8 @@ export default function MarketsDashboard({ symbol, onSelectSymbol, isDark }) {
         {status && <div className="sm:hidden"><LiveBadge ok={status[0]} text={status[1]} /></div>}
       </section>
 
-      {picking && <CoinSheet onClose={() => setPicking(false)}>{list}</CoinSheet>}
+      {choosingAlgo && <AlgoPicker algo={algo} base={base} onClose={() => setChoosingAlgo(false)} />}
+      {picking && <Sheet title="Choose a coin" onClose={() => setPicking(false)}>{list}</Sheet>}
     </div>
   );
 }

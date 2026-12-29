@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import { Search, Star, X } from 'lucide-react';
 import { sparkPoints } from '../../utils/markets';
 
@@ -70,5 +70,30 @@ export function LiveBadge({ ok, text }) {
       <span aria-hidden="true" className="w-[7px] h-[7px] rounded-full" style={{ background: `var(${ok ? '--apple-green' : '--apple-orange'})` }} />
       {text}
     </span>
+  );
+}
+
+/** From the bottom on phones, centred on wider screens. A native dialog: focus stays inside and Esc closes it. */
+export function Sheet({ title, onClose, children }) {
+  const ref = useRef(null);
+  useEffect(() => {
+    const el = ref.current, root = document.documentElement, before = root.style.overflow;
+    el.showModal();
+    root.style.overflow = 'hidden';
+    return () => { root.style.overflow = before; if (el.open) el.close(); };
+  }, []);
+  return (
+    <dialog ref={ref} aria-label={title} onClose={onClose} onClick={(e) => { if (e.target === ref.current) onClose(); }}
+      className="fixed inset-x-0 bottom-0 top-auto m-0 mx-auto w-full max-w-[520px] h-[82dvh] max-h-none p-0 rounded-t-3xl sm:inset-0 sm:m-auto sm:h-[620px] sm:max-h-[90dvh] sm:rounded-3xl border-0 bg-apple-surface text-apple-text overflow-hidden backdrop:bg-black/40">
+      <div className="flex flex-col h-full">
+        <div className="flex items-center justify-between pl-4 pr-2 pt-2">
+          <h2 className="text-[15px] font-semibold" tabIndex={-1} autoFocus style={{ outline: 'none' }}>{title}</h2>
+          <button type="button" onClick={onClose} aria-label="Close" className={`grid place-items-center w-11 h-11 rounded-xl text-apple-muted hover:text-apple-text cursor-pointer ${ring}`}>
+            <X className="w-4 h-4" aria-hidden="true" />
+          </button>
+        </div>
+        {children}
+      </div>
+    </dialog>
   );
 }

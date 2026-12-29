@@ -36,7 +36,7 @@ test('coin charts share the look of the Execution Chart', () => {
 });
 
 test('coin picker, states and controls are there', () => {
-  assert.match(dash, /showModal\(\)/);
+  assert.match(read('markets', 'parts.jsx'), /showModal\(\)/);
   assert.match(dash, /Try again/);
   assert.match(dash, /No favorites yet/);
   assert.match(dash, /aria-pressed=\{interval === t\.id\}/);
