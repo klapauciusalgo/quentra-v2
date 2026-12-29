@@ -1486,6 +1486,19 @@ async def get_landing_summary(symbol: str = Query(default="BTCUSDT", description
     return build_landing_summary(catalog, sym, market.get("yearly", []), market.get("since_start"))
 
 
+@app.get("/api/landing/now")
+async def get_landing_now():
+    """Public landing-page readings: counts from the Signal Radar, the Screener and Altseason."""
+    import altseason_api
+    import market_data
+    from landing_now import landing_now
+    from live_signal_engine import live_signal_engine
+    from signal_radar import build_radar
+
+    return await landing_now.read(lambda: build_radar(live_signal_engine),
+                                  lambda: altseason_api.load_document()[1], market_data.service)
+
+
 @app.get("/api/market/yearly")
 async def get_market_yearly(symbol: str = Query(default="BTCUSDT", description="Symbol: BTCUSDT, ETHUSDT")):
     """Public calendar-year buy-and-hold returns of the asset (closed daily candles)."""

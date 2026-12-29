@@ -77,3 +77,32 @@ export function yearComparison(years = []) {
     latest,
   };
 }
+
+const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+const sum = (counts) => Object.values(counts || {}).reduce((a, b) => a + b, 0);
+const perCoin = (counts) => Object.entries(counts).map(([coin, n]) => `${n || 'none'} on ${coin}`).join(', ');
+const ALTSEASON_COLOR = { WATCH: '--apple-orange', CONFIRM: '--apple-green', HOLD: '--apple-blue' };
+
+/**
+ * The four readings under the hero, from GET /api/landing/now. `now` is null while it loads.
+ * A part the server could not read says so: a gap must never look like a zero.
+ */
+export function landingReadings(now) {
+  const { radar, breadth, altseason } = now || {};
+  const near = sum(radar?.near);
+  const open = sum(radar?.positions);
+  const share = breadth?.total ? (breadth.above / breadth.total) * 100 : null;
+  const reading = (id, label, known, value, sub, color) => (known
+    ? { id, label, value, sub, color }
+    : { id, label, value: null, sub: now ? 'Not available right now' : '', color: '--apple-muted' });
+  return [
+    reading('near', 'Close to a signal', radar, near ? plural(near, 'setup') : 'None',
+      near && isNum(radar?.nearest_pct) ? `nearest ${radar.nearest_pct.toFixed(2)}% away` : 'on BTC and ETH', '--apple-blue'),
+    reading('positions', 'In a position', radar, open ? plural(open, 'algo') : 'None',
+      open ? perCoin(radar.positions) : 'on BTC and ETH', open ? '--apple-green' : '--apple-muted'),
+    reading('breadth', 'Above daily EMA 50', share !== null, `${Math.round(share)}% of coins`,
+      `${breadth?.above} of ${breadth?.total}`, share >= 50 ? '--apple-green' : '--apple-red'),
+    reading('altseason', 'Altseason', altseason, altseason && altseason.state.charAt(0) + altseason.state.slice(1).toLowerCase(),
+      `${altseason?.met} of ${altseason?.conditions} conditions met`, ALTSEASON_COLOR[altseason?.state] || '--apple-muted'),
+  ];
+}

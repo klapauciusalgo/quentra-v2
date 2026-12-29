@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { algosFromCatalog, algoKind, fmtPct, leaderboardScale, yearComparison } from './landingData.js';
+import { algosFromCatalog, algoKind, fmtPct, landingReadings, leaderboardScale, yearComparison } from './landingData.js';
 
 test('catalog fallback is sorted by total return and keeps only public fields', () => {
   const out = algosFromCatalog([
@@ -48,4 +48,25 @@ test('year comparison: shared zero line, down years beaten, worst and latest yea
   assert.equal(y.worst.year, 2022);
   assert.equal(y.latest.year, 2023);
   assert.equal(yearComparison([]), null);
+});
+
+test('landing readings: counts in words, gaps never shown as zero', () => {
+  const by = (now) => Object.fromEntries(landingReadings(now).map((r) => [r.id, r]));
+  const now = {
+    radar: { near: { BTC: 3, ETH: 2 }, nearest_pct: 0.341, positions: { BTC: 4, ETH: 0 } },
+    breadth: { above: 110, total: 394 },
+    altseason: { state: 'WATCH', met: 3, conditions: 3 },
+  };
+  let r = by(now);
+  assert.deepEqual([r.near.value, r.near.sub], ['5 setups', 'nearest 0.34% away']);
+  assert.deepEqual([r.positions.value, r.positions.sub], ['4 algos', '4 on BTC, none on ETH']);
+  assert.deepEqual([r.breadth.value, r.breadth.sub, r.breadth.color], ['28% of coins', '110 of 394', '--apple-red']);
+  assert.deepEqual([r.altseason.value, r.altseason.sub, r.altseason.color], ['Watch', '3 of 3 conditions met', '--apple-orange']);
+
+  r = by({ ...now, radar: { near: { BTC: 1, ETH: 0 }, nearest_pct: null, positions: { BTC: 0, ETH: 0 } } });
+  assert.deepEqual([r.near.value, r.near.sub, r.positions.value], ['1 setup', 'on BTC and ETH', 'None']);
+
+  r = by({ radar: null, breadth: null, altseason: null });
+  for (const x of Object.values(r)) assert.deepEqual([x.value, x.sub], [null, 'Not available right now']);
+  assert.ok(landingReadings(null).every((x) => x.value === null && x.sub === ''));
 });

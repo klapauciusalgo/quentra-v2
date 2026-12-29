@@ -3,7 +3,7 @@ import React from 'react';
 const DISCOVER_LINKS = [
   { label: 'Trading terminal', href: '/app' },
   { label: 'Leaderboard', href: '/#leaderboard' },
-  { label: 'Product tour', href: '/#tour' },
+  { label: 'Features', href: '/#features' },
 ];
 
 const RESEARCH_LINKS = [
@@ -80,7 +80,7 @@ export default function Footer({ status = {}, onLaunch }) {
             />
             <strong className="font-medium text-apple-text">{statusLabel}</strong>
             <span aria-hidden="true">·</span>
-            <span>BTC / ETH coverage</span>
+            <span>BTC / ETH algorithms</span>
           </div>
         </div>
 

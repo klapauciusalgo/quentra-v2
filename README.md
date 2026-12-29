@@ -489,6 +489,8 @@ research/                    # Skrip dan hasil riset
 | `GET /api/signals/live` | Sinyal aktif |
 | `GET /api/signals/radar` | Jarak tiap algo ke entry dan exit |
 | `GET /api/altseason` | Data dashboard Altseason |
+| `GET /api/landing/summary` | Rekam jejak algo dibanding buy & hold untuk landing page |
+| `GET /api/landing/now` | Kondisi pasar ringkas untuk landing page (setup dekat entry, posisi, coin di atas EMA 50, status Altseason) |
 | `/api/wallet/*` | Login, portfolio, order, posisi, automation, dan notifikasi (perlu sesi wallet) |
 | `WS /ws` | Harga, candle, dan sinyal real-time |
 

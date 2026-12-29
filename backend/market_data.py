@@ -636,6 +636,23 @@ class MarketData:
             return await asyncio.shield(self._flight(("coins", signals, key), build))
         return cached[1]
 
+    async def breadth(self, tf: str, ema: int) -> Optional[dict]:
+        """How many coins trade above their EMA, as on the Screener. Reads only what the scan
+        already holds and does not count as someone using the Screener, so it never adds scans."""
+        await self.ensure_prices()
+        slot, now = mi.EMA_PERIODS.index(ema), self.prices_at
+        above = total = 0
+        for symbol, row in self.prices.items():
+            frame = self.frames.get(symbol, {}).get(tf)
+            if symbol not in self.universe or frame is None or now >= frame.bar + FRAME_MAX_BEHIND * INTERVALS[tf]:
+                continue
+            gap = mi.snapshot(frame, row.price)[slot]
+            if gap is not None:
+                total += 1
+                above += gap > 0
+        # Shortly after a start only the biggest coins are in: too few to speak for the market.
+        return {"above": above, "total": total} if total and total >= len(self.universe) / 2 else None
+
     # ---- candles
     async def klines(self, symbol: str, interval: str, limit: int, end_time: Optional[int]) -> bytes:
         await self.ensure_universe()
